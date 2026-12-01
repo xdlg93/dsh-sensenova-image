@@ -32,6 +32,18 @@
       },
       "versions": [
         {
+          "version": "0.5.6",
+          "publishTimestamp": 1796093743,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xdlg93/dsh-sensenova-image",
+            "commit": "8cbd84e965c887d85dc277049a5867a1df4bbc74"
+          },
+          "engines": {
+            "dsh": "^0.2.2-rc.5 || ^0.2.3-alpha.2"
+          }
+        },
+        {
           "version": "0.5.5",
           "publishTimestamp": 1795765652,
           "source": {
