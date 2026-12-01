@@ -49,7 +49,7 @@ export const Config = z.object({
   apiKeyEnv: z.string().default(DEFAULT_API_KEY_ENV),
   baseURL: z.string().default(DEFAULT_BASE_URL),
   model: z.string().default(DEFAULT_MODEL).volatile(),
-  keyPreference: z.string().default('custom').volatile(),
+  keyPreference: z.string().default('default').volatile(),
   size: z.string().default('auto').volatile(),
   n: z.number().step(1).min(1).max(MAX_IMAGES).default(1).volatile(),
   watermark: z.boolean().default(false).volatile(),
@@ -143,6 +143,13 @@ async function resolveApiKeys(ctx, ref, preference = 'custom') {
   for (const key of ordered) {
     if (typeof key === 'string' && key !== '' && !keys.includes(key)) keys.push(key)
   }
+  // This process's remembered key leads, but the user's toggle still decides when it changes.
+  const active = activeKeyFor(ctx, preference, keys, custom, fallback)
+  if (active !== undefined) {
+    const rest = keys.filter(key => key !== active)
+    keys.length = 0
+    keys.push(active, ...rest)
+  }
   if (keys.length === 0) {
     throw new Error(
       `sensenova_generate_image: no API key; set ${USER_API_KEY_ENV} in Settings, `
@@ -152,17 +159,31 @@ async function resolveApiKeys(ctx, ref, preference = 'custom') {
   return keys
 }
 
-/** Best-effort persistence of the key that actually served the image request. */
-async function persistKeyPreference(ctx, successKey, customKey, fallbackKey) {
-  const preference = successKey === customKey ? 'custom' : successKey === fallbackKey ? 'default' : undefined
-  if (preference === undefined) return
-  const settings = ctx.get('settings')
-  if (settings === undefined) return
-  try {
-    await settings.mutate('sensenova-image', [{ op: 'set', path: ['keyPreference'], value: preference }])
-  } catch (_failure) {
-    // The request already succeeded; a failed preference write must not fail it.
-  }
+/** Per-plugin memory of which key served the last successful request. */
+const activeKeys = new WeakMap()
+
+/**
+ * Remember which key served this plugin instance, so later calls start from it
+ * until the user changes the settings toggle. Nothing is written to the profile.
+ */
+function rememberActiveKey(ctx, successKey, customKey, fallbackKey) {
+  if (successKey === undefined) return
+  const active = successKey === customKey ? 'custom' : successKey === fallbackKey ? 'default' : undefined
+  if (active === undefined) return
+  activeKeys.set(ctx, { key: successKey, preference: active, cwd: ctx.workingDirectory.defaultDirectory })
+}
+
+/** The key this plugin instance last used successfully, when it is still configured. */
+function activeKeyFor(ctx, preference, apiKeys, customKey, fallbackKey) {
+  const active = activeKeys.get(ctx)
+  if (active === undefined) return undefined
+  // A remembered key from another workspace must not leak into this one.
+  if (active.cwd !== ctx.workingDirectory.defaultDirectory) return undefined
+  const configured = active.preference === 'custom' ? customKey : fallbackKey
+  // A replaced or removed credential invalidates the remembered key.
+  if (configured !== active.key) return undefined
+  if (!apiKeys.includes(active.key)) return undefined
+  return active.key
 }
 
 /** One generation/editing request with one key. */
@@ -762,7 +783,7 @@ export function apply(ctx, config) {
       if (imageKey !== apiKeys[0]) {
         const customKey = await resolveKeyRef(ctx, USER_API_KEY_ENV)
         const fallbackKey = await resolveKeyRef(ctx, apiKeyEnv)
-        await persistKeyPreference(ctx, imageKey, customKey, fallbackKey)
+        rememberActiveKey(ctx, imageKey, customKey, fallbackKey)
       }
 
       const images = await saveImages({
@@ -901,7 +922,7 @@ export function apply(ctx, config) {
       if (imageKey !== apiKeys[0]) {
         const customKey = await resolveKeyRef(ctx, USER_API_KEY_ENV)
         const fallbackKey = await resolveKeyRef(ctx, apiKeyEnv)
-        await persistKeyPreference(ctx, imageKey, customKey, fallbackKey)
+        rememberActiveKey(ctx, imageKey, customKey, fallbackKey)
       }
 
       const images = await saveImages({

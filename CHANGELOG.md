@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.6
+
+- Save the key-preference switch immediately so a page refresh keeps it, default it to off, and stop hard-coding it in the bundle patch.
+- Keep automatic key failover session-scoped: the key that serves a request leads later calls in the same run, but the **Prefer the custom key** toggle is no longer rewritten automatically, and the memory does not survive a restart.
+- Drop the precedence claim from the API key status line, show save feedback that names the current preferred key for four seconds, and align the API key hint with the switch.
+- Fix a crash when the image tool read its per-process key memory.
+
 ## 0.5.5
 
 - Add the embedded `sensenova-prompt` skill: nine-dimension prompt checklist, five templates, gallery-derived examples, and a confirmation-before-generation flow.

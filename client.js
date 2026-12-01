@@ -34,13 +34,18 @@ window.__ModuleLoader__.load({
       updateStepRestoring: '恢复旧版本',
       updateNetworkHint: 'Git 主机不可达：请确认启动 DSH 的进程能访问 GitHub（代理需在启动 DSH 前设置），或改用可访问的安装源。',
       keyPreference: '优先使用自定义 Key',
-      keyPreferenceHint: '关闭时优先使用默认 Key；当前 Key 触发限流或额度限制时，会自动尝试另一套 Key，成功后把优先 Key 切换过去。',
-      keyPreferenceNoCustom: '未设置自定义 Key，当前只能使用默认 Key。',
+      keyPreferenceHint: '关闭时优先使用默认 Key；当前 Key 触发限流或额度限制时，会自动尝试另一套 Key，本次运行内后续请求优先用它；开关只由你手动切换，不会被自动改写。',
+      keyPreferenceNoCustom: '未保存自定义 Key，只能使用默认 Key。',
+      keyPreferenceSaved: '已保存。',
+      keyPreferenceSavedDefault: '已保存，当前优先使用默认 Key。',
+      keyPreferenceSavedCustom: '已保存，当前优先使用自定义 Key。',
       apiKey: 'API Key',
-      apiKeyHint: '默认使用当前配置的 SENSENOVA_API_KEY；填写并保存后优先使用你的 Key。Key 保存在 DSH 凭据库，不会写入配置文件。',
+      apiKeyHint: '保存你的 Key 后可在下方切换优先使用哪套；默认使用当前配置的 SENSENOVA_API_KEY。Key 保存在 DSH 凭据库，不会写入配置文件。',
       apiKeyPlaceholder: 'sk-...',
-      apiKeyDefault: '未设置自定义 Key，使用默认配置。',
-      apiKeyConfigured: '已设置自定义 Key，优先使用它。',
+      apiKeyDefault: '未设置自定义 Key，只使用默认 Key。',
+      apiKeyConfigured: '已保存自定义 Key。',
+      apiKeySavedDefault: 'Key 已保存。当前优先使用默认 Key。',
+      apiKeySavedCustom: 'Key 已保存。当前优先使用自定义 Key。',
       apiKeySave: '保存 Key',
       apiKeyClear: '清除',
       apiKeySaving: '保存中…',
@@ -116,13 +121,18 @@ window.__ModuleLoader__.load({
       updateStepRestoring: 'Restoring the old version',
       updateNetworkHint: 'The Git host is unreachable: make sure the process running DSH can reach GitHub (set the proxy before starting DSH), or use a reachable install source.',
       keyPreference: 'Prefer the custom key',
-      keyPreferenceHint: 'When off, the default key is preferred. If the current key is rate-limited or out of quota, the other configured key is tried automatically and becomes the preferred key after it succeeds.',
-      keyPreferenceNoCustom: 'No custom key is saved; only the default key is available.',
+      keyPreferenceHint: 'When off, the default key is preferred. If the current key is rate-limited or out of quota, the other configured key is tried automatically and later requests in this run use it first. Only you change this toggle; it is never rewritten automatically.',
+      keyPreferenceNoCustom: 'No custom key saved; only the default key can be used.',
+      keyPreferenceSaved: 'Saved.',
+      keyPreferenceSavedDefault: 'Saved. The default key is now preferred.',
+      keyPreferenceSavedCustom: 'Saved. The custom key is now preferred.',
       apiKey: 'API key',
-      apiKeyHint: 'Uses the configured SENSENOVA_API_KEY by default. A key saved here takes precedence. The key is stored in the DSH credential store, never in the plugin configuration.',
+      apiKeyHint: 'Saving a key here lets you choose which key is preferred below; the configured SENSENOVA_API_KEY is the default. The key is stored in the DSH credential store, never in the plugin configuration.',
       apiKeyPlaceholder: 'sk-...',
-      apiKeyDefault: 'No custom key; using the default configuration.',
-      apiKeyConfigured: 'A custom key is saved and takes precedence.',
+      apiKeyDefault: 'No custom key saved; only the default key is used.',
+      apiKeyConfigured: 'A custom key is saved.',
+      apiKeySavedDefault: 'Key saved. The default key is currently preferred.',
+      apiKeySavedCustom: 'Key saved. The custom key is currently preferred.',
       apiKeySave: 'Save key',
       apiKeyClear: 'Clear',
       apiKeySaving: 'Saving…',
@@ -319,6 +329,7 @@ window.__ModuleLoader__.load({
       const [keyInfo, setKeyInfo] = React.useState({ configured: false, writable: true })
       const [keyStatus, setKeyStatus] = React.useState('idle')
       const [keyError, setKeyError] = React.useState('')
+      const [keyPreferenceNotice, setKeyPreferenceNotice] = React.useState('')
       const [update, setUpdate] = React.useState({ phase: 'idle', current: undefined, latest: undefined, source: undefined, installedSource: undefined, message: '', steps: [], logs: [] })
       const updateRequestId = React.useRef(undefined)
 
@@ -368,6 +379,37 @@ window.__ModuleLoader__.load({
       const current = draft ?? value
       const writable = snapshot.writable !== false
       const busy = status === 'saving'
+
+      /**
+       * Key preference is not a draft field: apply it as soon as the switch
+       * moves, so a page refresh cannot bring back the old value and the next
+       * image call uses the chosen key without pressing Save.
+       */
+      const setKeyPreference = async next => {
+        if (!writable || busy || status === 'saving') return
+        const target = next ? 'custom' : 'default'
+        if (target === value.keyPreference) return
+        setStatus('saving')
+        setError('')
+        setKeyPreferenceNotice('')
+        try {
+          const ok = await form.mutate([{ op: 'set', path: ['keyPreference'], value: target }])
+          if (ok) {
+            setStatus('saved')
+            if (draft !== null) setDraft({ ...draft, keyPreference: target })
+            setKeyPreferenceNotice(target === 'custom' ? t('keyPreferenceSavedCustom') : t('keyPreferenceSavedDefault'))
+            window.setTimeout(() => setKeyPreferenceNotice(''), 4000)
+          } else {
+            setStatus('error')
+            setError(t('failed'))
+            setKeyPreferenceNotice(t('failed'))
+          }
+        } catch (_failure) {
+          setStatus('error')
+          setError(t('failed'))
+          setKeyPreferenceNotice(t('failed'))
+        }
+      }
 
       const set = (key, next) => {
         setStatus('idle')
@@ -507,7 +549,7 @@ window.__ModuleLoader__.load({
         }
         next.outputDir = String(next.outputDir ?? '').trim() || 'generated-images'
         const ops = []
-        for (const key of ['keyPreference', 'size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
+        for (const key of ['size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
           if (next[key] !== value[key]) ops.push({ op: 'set', path: [key], value: next[key] })
         }
         if (ops.length === 0) {
@@ -621,11 +663,11 @@ window.__ModuleLoader__.load({
             ].filter(Boolean).join(' · ')),
             update.phase === 'checking' ? h('div', { className: 'sn-mini-hint' }, t('updateChecking')) : null,
             update.phase === 'running' ? h('div', { className: 'sn-mini-hint' }, t('updateRunning')) : null,
-            (update.phase === 'running' || update.phase === 'error') && update.steps.length > 0 ? h('div', { className: 'sn-mini-hint' }, update.steps.map(step => updateStepLabels[step] ?? step).join(' → ')) : null,
+            (update.steps?.length ?? 0) > 0 && (update.phase === 'running' || update.phase === 'error') ? h('div', { className: 'sn-mini-hint' }, update.steps.map(step => updateStepLabels[step] ?? step).join(' → ')) : null,
             update.phase === 'idle' && update.message !== '' ? h('div', { className: 'sn-mini-hint' }, update.message) : null,
             update.phase === 'done' ? h('div', { className: 'sn-mini-hint' }, update.message) : null,
             update.phase === 'error' ? h('div', { className: 'sn-mini-hint sn-error', role: 'alert', style: { whiteSpace: 'pre-wrap', maxHeight: '220px', overflow: 'auto', fontFamily: 'monospace', fontSize: '11px' } }, update.message) : null,
-            (update.phase === 'running' || update.phase === 'error') && update.logs.length > 0 ? h('pre', { className: 'sn-mini-hint', style: { whiteSpace: 'pre-wrap', maxHeight: '180px', overflow: 'auto', fontFamily: 'monospace', fontSize: '11px', margin: 0 } }, update.logs.join('')) : null,
+            (update.logs?.length ?? 0) > 0 && (update.phase === 'running' || update.phase === 'error') ? h('pre', { className: 'sn-mini-hint', style: { whiteSpace: 'pre-wrap', maxHeight: '180px', overflow: 'auto', fontFamily: 'monospace', fontSize: '11px', margin: 0 } }, update.logs.join('')) : null,
             h('div', { className: 'sn-key-actions' },
               update.phase === 'ready' ? h('button', {
                 type: 'button',
@@ -670,7 +712,7 @@ window.__ModuleLoader__.load({
               }, t('apiKeyClear')) : null,
               h('span', { className: 'sn-key-state' }, keyConfigured ? t('apiKeyConfigured') : t('apiKeyDefault')),
             ),
-            keyStatus === 'saved' ? h('div', { className: 'sn-mini-hint' }, t('apiKeySaved')) : null,
+            keyStatus === 'saved' ? h('div', { className: 'sn-mini-hint' }, keyPreference === 'custom' ? t('apiKeySavedCustom') : t('apiKeySavedDefault')) : null,
             keyStatus === 'cleared' ? h('div', { className: 'sn-mini-hint' }, t('apiKeyCleared')) : null,
             keyStatus === 'error' ? h('div', { className: 'sn-mini-hint sn-error', role: 'alert' }, keyError) : null,
             keyConfigured && keyInfo.masked ? h('div', { className: 'sn-mini-hint' }, keyInfo.masked) : null,
@@ -681,8 +723,9 @@ window.__ModuleLoader__.load({
               checked: keyPreference === 'custom',
               disabled: !writable || busy || !keyConfigured,
               label: t('keyPreference'),
-              onChange: next => set('keyPreference', next ? 'custom' : 'default'),
+              onChange: next => { void setKeyPreference(next) },
             }),
+            keyPreferenceNotice !== '' ? h('div', { className: 'sn-mini-hint' }, keyPreferenceNotice) : null,
             !keyConfigured ? h('div', { className: 'sn-mini-hint' }, t('keyPreferenceNoCustom')) : null,
           )),
           row(t('verification'), t('verificationHint'), h(Toggle, {
