@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.7
+
+- Fix the in-plugin updater failing with `pluginManager/listBundles expected 1 argument(s), got 0` by passing the current DSH `listBundles({})` options argument.
+- Add `RELEASING.md` covering the version-number rules, annotated tags and release notes, first-time GitHub Pages setup, and the fixed post-release report.
+
 ## 0.5.6
 
 - Save the key-preference switch immediately so a page refresh keeps it, default it to off, and stop hard-coding it in the bundle patch.

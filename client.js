@@ -424,7 +424,7 @@ window.__ModuleLoader__.load({
         }
         setUpdate(previous => ({ ...previous, phase: 'checking', message: '' }))
         try {
-          const bundles = await pluginManager.listBundles()
+          const bundles = await pluginManager.listBundles({})
           const currentBundle = bundles.ok ? bundles.value.find(bundle => bundle.name === PLUGIN_NAME) : undefined
           const index = await fetchMarketIndex()
           const entry = index?.plugins?.find(plugin => plugin.name === PLUGIN_NAME)
@@ -465,7 +465,7 @@ window.__ModuleLoader__.load({
 
       const readInstalledVersion = async () => {
         try {
-          const bundles = await pluginManager.listBundles()
+          const bundles = await pluginManager.listBundles({})
           return bundles.ok ? bundles.value.find(bundle => bundle.name === PLUGIN_NAME)?.version : undefined
         } catch (_failure) {
           return undefined
