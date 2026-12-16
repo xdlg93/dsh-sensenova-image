@@ -1,6 +1,6 @@
 {
   "name": "dsh-sensenova-image",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "private": false,
   "description": "SenseNova U1.6 Lite text-to-image tool with 6.8 Flash visual checks and a settings page for DeepSeek Harness",
   "license": "MIT",
@@ -26,7 +26,7 @@
     "RELEASING.md"
   ],
   "engines": {
-    "dsh": "^0.2.2-rc.5 || ^0.2.3-alpha.2"
+    "dsh": "^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",

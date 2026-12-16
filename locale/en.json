@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "SenseNova image (U1.6 Lite)",
+    "title": "SenseNova image",
     "description": "Generate images with SenseNova U1.6 Lite and check them with sensenova-6.8-flash; the settings page controls size, watermark, and other defaults.",
     "detail": "docs/DETAIL.md"
   }

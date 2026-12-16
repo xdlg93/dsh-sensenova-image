@@ -1,4 +1,4 @@
-# SenseNova 文生图（U1.6 Lite）
+# SenseNova 文生图
 
 本插件把商汤日日新 **SenseNova U1.6 Lite** 图片模型接入 DeepSeek Harness，并用 **SenseNova 6.8 Flash** 做生成后的视觉核对：
 
@@ -95,7 +95,7 @@ DSH 没有全局“工具优先级”开关，模型是根据系统提示和工�
 
 ## 设置页（推荐）
 
-在 Web GUI 的 **设置 → SenseNova 文生图（U1.6 Lite）** 中可以直接选择默认参数，保存后下一次工具调用生效：
+在 Web GUI 的 **设置 → SenseNova 文生图** 中可以直接选择默认参数，保存后下一次工具调用生效：
 
 | 选项 | 可选值 | 说明 |
 | --- | --- | --- |

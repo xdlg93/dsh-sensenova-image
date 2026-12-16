@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.8
+
+- Add DSH `0.3.0-rc.2` and later 0.3.x to `engines.dsh`, so the installer no longer rejects the plugin on that line.
+- Keep 0.2.x installs working by retrying the zero-argument `pluginManager.listBundles()` call when the 0.3.x options call is refused.
+- Rename the settings page title from "SenseNova 文生图（U1.6 Lite）" to "SenseNova 文生图".
+
 ## 0.5.7
 
 - Fix the in-plugin updater failing with `pluginManager/listBundles expected 1 argument(s), got 0` by passing the current DSH `listBundles({})` options argument.

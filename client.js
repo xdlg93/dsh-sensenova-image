@@ -10,8 +10,8 @@ window.__ModuleLoader__.load({
     const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/xdlg93/dsh-sensenova-image@main/docs/index.json'
 
     const zh = {
-      nav: 'SenseNova 文生图（U1.6 Lite）',
-      title: 'SenseNova 文生图（U1.6 Lite）',
+      nav: 'SenseNova 文生图',
+      title: 'SenseNova 文生图',
       intro: '设置默认请求参数。生成后会用 sensenova-6.8-flash 做视觉核对；智能体调用 sensenova_generate_image 时，未显式传入的参数会使用这里的值。',
       update: '插件更新',
       updateHint: '无需卸载，直接覆盖安装最新版本；更新期间页面可能重载。',
@@ -97,8 +97,8 @@ window.__ModuleLoader__.load({
     }
 
     const en = {
-      nav: 'SenseNova image (U1.6 Lite)',
-      title: 'SenseNova image (U1.6 Lite)',
+      nav: 'SenseNova image',
+      title: 'SenseNova image',
       intro: 'Set the default request parameters. Each generated image is checked with sensenova-6.8-flash; when an agent calls sensenova_generate_image without an explicit value, the value here is used.',
       update: 'Plugin update',
       updateHint: 'Update in place to the latest version without uninstalling; the page may reload during the update.',
@@ -287,6 +287,21 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
+    /**
+     * DSH 0.3.x requires an options object; 0.2.x expects no arguments.
+     * Try the current signature first and fall back only for that exact
+     * argument-count refusal, so the update row works on both lines.
+     */
+    async function listBundlesCompat(pluginManager) {
+      try {
+        return await pluginManager.listBundles({})
+      } catch (error) {
+        const message = String(error instanceof Error ? error.message : error)
+        if (!/expected 0 argument/i.test(message)) throw error
+        return await pluginManager.listBundles()
+      }
+    }
+
     function sourceSpec(source) {
       if (source === undefined || source.type !== 'git' || typeof source.url !== 'string' || typeof source.commit !== 'string') return undefined
       const url = source.url.replace(/\.git$/u, '')
@@ -424,7 +439,7 @@ window.__ModuleLoader__.load({
         }
         setUpdate(previous => ({ ...previous, phase: 'checking', message: '' }))
         try {
-          const bundles = await pluginManager.listBundles({})
+          const bundles = await listBundlesCompat(pluginManager)
           const currentBundle = bundles.ok ? bundles.value.find(bundle => bundle.name === PLUGIN_NAME) : undefined
           const index = await fetchMarketIndex()
           const entry = index?.plugins?.find(plugin => plugin.name === PLUGIN_NAME)
@@ -465,7 +480,7 @@ window.__ModuleLoader__.load({
 
       const readInstalledVersion = async () => {
         try {
-          const bundles = await pluginManager.listBundles({})
+          const bundles = await listBundlesCompat(pluginManager)
           return bundles.ok ? bundles.value.find(bundle => bundle.name === PLUGIN_NAME)?.version : undefined
         } catch (_failure) {
           return undefined
