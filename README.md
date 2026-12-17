@@ -1,20 +1,20 @@
 # dsh-sensenova-image
 
-A DeepSeek Harness plugin that exposes **SenseNova U1.6 Lite** as image generation and editing tools, with a settings page for the default request parameters and a **SenseNova 6.8 Flash** visual check after generation.
+A DeepSeek Harness plugin that exposes a **SenseNova U-series** image model as generation and editing tools, with a settings page for the default request parameters and a **SenseNova Flash-series** visual check after generation.
 
 Models:
 
-- `sensenova-u1.6-lite` — image generation
-- `sensenova-6.8-flash` — visual check of each generated image (same API key)
+- **SenseNova U series** — image generation and editing; default model ID `sensenova-u1.6-lite`
+- **SenseNova Flash series** — visual check of each generated image (same API key); default `sensenova-6.9-flash`
 
 ## Features
 
-- Generate images from Chinese or English prompts through `/v1/images/generations` with `sensenova-u1.6-lite`.
+- Generate images from Chinese or English prompts through `/v1/images/generations` with the configured U-series model.
 - Edit 1-5 reference images through `/v1/images/edits`; each reference may be a public URL, a Base64 data URL, or a local file path read by the plugin.
 - An embedded **sensenova-prompt** skill checks the request against a nine-dimension prompt checklist, expands missing details, and asks you to confirm or edit the prompt before generating.
 - Download the result and save it in the session working directory; return an absolute path, byte size, temporary URL, and ready-to-use Markdown.
-- Check each image against the prompt with `sensenova-6.8-flash` and return `pass` / `warn` / `fail` plus issues; a failed check does not discard the image. If a payload/model returns HTTP 400, the check falls back to a Base64 data URL and then `sensenova-6.8-flash-lite`; an unsupported combination is skipped quietly.
-- Choose size/resolution (default `auto`), image count, watermark, prompt polish/expand, text-and-quality enhancement (`self_correction`), visual check, output format, and save directory on **Settings → SenseNova 文生图**, with a note for each option.
+- Check each image against the prompt with a configured Flash-series model and return `pass` / `warn` / `fail` plus issues; a failed check does not discard the image. If the temporary URL returns HTTP 400, the check retries the same model with a Base64 data URL; an unsupported payload is skipped quietly.
+- Choose the U-series image model, the Flash-series visual-check model, size/resolution (default `auto`), image count, watermark, prompt polish/expand, text-and-quality enhancement (`self_correction`), visual check, output format, and save directory on **Settings → SenseNova 文生图**, with a note for each option.
 - Explicit tool-call parameters override the saved defaults.
 - Works for the root agent and subagents / agent teams.
 
@@ -39,7 +39,7 @@ The plugin registers the model-facing skill **sensenova-prompt**. Before an imag
 5. generate only after confirmation, or when you explicitly say "直接生成 / 不用确认";
 6. use the tool's `verification` field instead of reading the image with the session model.
 
-The skill includes templates for posters, infographics, illustration/photo, portrait, and editing, plus patterns from the U1 Pro and U1.6 Lite galleries (153 examples).
+The skill includes templates for posters, infographics, illustration/photo, portrait, and editing, plus patterns from the U-series galleries (153 examples).
 
 ## Agent priority policy
 
@@ -61,14 +61,14 @@ This is a prompt-level default, not a hard tool lock. An explicit user instructi
    `https://xdlg93.github.io/dsh-sensenova-image/index.json`
 
    Mirrors: `https://cdn.jsdelivr.net/gh/xdlg93/dsh-sensenova-image@main/docs/index.json` and `https://raw.githubusercontent.com/xdlg93/dsh-sensenova-image/main/docs/index.json`. The CDN and raw mirrors can lag briefly.
-4. Search for `sensenova` and install version `0.5.8` (or an older version from the Versions list).
+4. Search for `sensenova` and install version `0.5.9` (or an older version from the Versions list).
 
-The API key is read from the `SENSENOVA_API_KEY` credential reference by default. You can also save a custom key on **Settings → SenseNova 文生图**: it is stored in the DSH credential store and takes precedence; clear it to fall back to `SENSENOVA_API_KEY`. The same key is used for `sensenova-u1.6-lite` and the `sensenova-6.8-flash` visual check.
+The API key is read from the `SENSENOVA_API_KEY` credential reference by default. You can also save a custom key on **Settings → SenseNova 文生图**: it is stored in the DSH credential store and takes precedence; clear it to fall back to `SENSENOVA_API_KEY`. The same key is used for the U-series image model and the Flash-series visual check.
 
 ## Install manually from Git
 
 ```sh
-dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.5.8'
+dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.5.9'
 ```
 
 For a monorepo the plugin manager uses the package directory; this repository keeps the package at the root.
@@ -105,21 +105,24 @@ Open **Settings → SenseNova 文生图**:
 | Option | Values | Note |
 | --- | --- | --- |
 | API key | Text (password input) | Uses `SENSENOVA_API_KEY` by default; a saved custom key takes precedence and is stored in the DSH credential store, not in the plugin configuration |
+| Image model (U series) | Text | Model ID; defaults to `sensenova-u1.6-lite` |
+| Visual-check model (Flash series) | Text | Model ID; defaults to `sensenova-6.9-flash` |
 | Size / resolution | auto (default), 2048×2048 (1:1, 2K), 2720×1536 (16:9, 2K), 1536×2720 (9:16, 2K), 1664×2496 (2:3, 2K), 2496×1664 (3:2, 2K), 4096×4096 (1:1, 4K), custom | The API has no separate `resolution` parameter; `size` is the output resolution. `auto` follows the main image for edits; width and height must be 512–4096, multiples of 32, at most 3:1 apart |
 | Images per call | 1–4 | More images take longer and consume more quota |
 | Watermark | On / Off | Off produces a clean original during the free public beta |
 | Prompt polish/expand (`prompt_extend`) | On / Off | The provider polishes/expands the prompt and falls back to the original prompt if expansion fails |
 | Text and quality enhancement (`self_correction`) | On / Off | Improves text accuracy and overall image quality |
-| Visual check | On / Off | Checks each image with `sensenova-6.8-flash`, falling back to Base64 and `sensenova-6.8-flash-lite`; an unsupported 400 is skipped quietly |
+| Visual check | On / Off | Checks each image with the configured Flash-series model, retrying with Base64 on a 400; an unsupported payload is skipped quietly |
 | Output format | PNG / JPEG / WebP | PNG is lossless and larger; JPEG/WebP are smaller |
 | Save directory | Text | Relative to the session working directory; defaults to `generated-images` |
 
 Saved values are volatile configuration: they apply to the next tool call without a restart.
 
-Defaults: `n` stays 1-4 even though the docs currently support only `n=1`; `watermark` defaults to `false`; `response_format` is internal `url` (not exposed in the UI).
+Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-flash`; `n` stays 1-4 even though the docs currently support only `n=1`; `watermark` defaults to `false`; `response_format` is internal `url` (not exposed in the UI).
 
 ## Versions
 
+- `0.5.9` — use generic U-series/Flash-series descriptions, add a configurable image model and a single configurable Flash-series visual-check model, and default the checker to `sensenova-6.9-flash`.
 - `0.5.8` — support DSH `0.3.0-rc.2`/0.3.x while keeping 0.2.x with a `listBundles` compatibility fallback; rename the settings page to SenseNova 文生图.
 - `0.5.7` — fix the in-plugin updater for the current DSH `listBundles(options)` signature; document the release process.
 - `0.5.6` — save the preferred-key switch immediately, default it to off, keep failover session-scoped, and remove the ambiguous key status text.
@@ -138,7 +141,7 @@ Defaults: `n` stays 1-4 even though the docs currently support only `n=1`; `wate
 - `0.2.0` — Fast model + settings page.
 - `0.1.0` — initial Lite-only tool.
 
-All seventeen are preserved as Git tags (`v0.1.0` … `v0.5.8`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2`.
+All eighteen are preserved as Git tags (`v0.1.0` … `v0.5.9`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2`.
 
 ## Local directory (`link:`) installs
 

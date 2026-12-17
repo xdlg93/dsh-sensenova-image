@@ -1,5 +1,5 @@
 /**
- * SenseNova U1.6 Lite text-to-image tool with 6.8 Flash visual checks.
+ * SenseNova U-series text-to-image tool with Flash-series visual checks.
  *
  * The model is an image-generation model served by an OpenAI-compatible
  * `/v1/images/generations` endpoint; it has no chat-completions route. This
@@ -20,7 +20,7 @@ export const inject = ['tools', 'workingDirectory']
 
 const DEFAULT_BASE_URL = 'https://token.sensenova.cn/v1'
 const DEFAULT_MODEL = 'sensenova-u1.6-lite'
-const VISION_MODEL = 'sensenova-6.8-flash'
+const DEFAULT_VISION_MODEL = 'sensenova-6.9-flash'
 const DEFAULT_API_KEY_ENV = 'SENSENOVA_API_KEY'
 /** Optional user-supplied key; when configured it outranks `apiKeyEnv`. */
 const USER_API_KEY_ENV = 'SENSENOVA_IMAGE_API_KEY'
@@ -49,6 +49,7 @@ export const Config = z.object({
   apiKeyEnv: z.string().default(DEFAULT_API_KEY_ENV),
   baseURL: z.string().default(DEFAULT_BASE_URL),
   model: z.string().default(DEFAULT_MODEL).volatile(),
+  visionModel: z.string().default(DEFAULT_VISION_MODEL).volatile(),
   keyPreference: z.string().default('default').volatile(),
   size: z.string().default('auto').volatile(),
   n: z.number().step(1).min(1).max(MAX_IMAGES).default(1).volatile(),
@@ -65,6 +66,7 @@ function textConfig(config, key, fallback) {
   const value = config?.[key]
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback
 }
+
 
 function numberConfig(config, key, fallback) {
   const value = config?.[key]
@@ -331,11 +333,10 @@ function normalizeVerdict(value) {
 }
 
 /**
- * Ask `sensenova-6.8-flash` to check one generated image against the prompt.
- * The key and base URL are the same as the image call; a failure is reported
- * in the result instead of discarding the image.
+ * Ask the configured Flash-series model to check one generated image against
+ * the prompt. The key and base URL are the same as the image call; a failure
+ * is reported in the result instead of discarding the image.
  */
-const VISION_MODELS = ['sensenova-6.8-flash', 'sensenova-6.8-flash-lite']
 
 /** Send one vision request and classify its answer for the fallback chain. */
 async function requestVision({ baseURL, apiKey, model, imageUrl, prompt, signal, timeoutMs }) {
@@ -413,21 +414,18 @@ async function requestVision({ baseURL, apiKey, model, imageUrl, prompt, signal,
 }
 
 /**
- * Ask the vision models to check one generated image. For each configured key,
- * try the primary model with the temporary URL, then a Base64 data URL, then
- * the lighter model with both payloads. A key that is rate-limited or out of
- * quota moves to the next key; a 400 on every attempt is an unsupported
- * payload/model and is skipped quietly.
+ * Ask the configured Flash-series model to check one generated image. For each
+ * configured key, try the temporary URL, then a Base64 data URL. A key that is
+ * rate-limited or out of quota moves to the next key; a 400 on both payloads
+ * is an unsupported payload/model and is skipped quietly.
  */
-async function verifyImage({ baseURL, apiKeys, prompt, imageUrl, imageBytes, mediaType, signal, timeoutMs }) {
+async function verifyImage({ baseURL, apiKeys, visionModel, prompt, imageUrl, imageBytes, mediaType, signal, timeoutMs }) {
   const dataUrl = imageBytes === undefined
     ? undefined
     : `data:${mediaType};base64,${Buffer.from(imageBytes).toString('base64')}`
   const attempts = []
-  for (const model of VISION_MODELS) {
-    if (typeof imageUrl === 'string' && imageUrl !== '') attempts.push({ model, url: imageUrl })
-    if (dataUrl !== undefined) attempts.push({ model, url: dataUrl })
-  }
+  if (typeof imageUrl === 'string' && imageUrl !== '') attempts.push({ model: visionModel, url: imageUrl })
+  if (dataUrl !== undefined) attempts.push({ model: visionModel, url: dataUrl })
   for (const apiKey of apiKeys) {
     let last
     let keyRetryable = false
@@ -457,7 +455,7 @@ async function verifyImage({ baseURL, apiKeys, prompt, imageUrl, imageBytes, med
 }
 
 /** Download, save, and optionally visually verify every image in one API response. */
-async function saveImages({ ctx, config, payload, prompt, format, verify, signal, agent, filename, baseURL, apiKeys }) {
+async function saveImages({ ctx, config, payload, prompt, format, verify, signal, agent, filename, baseURL, apiKeys, visionModel }) {
   const session = agent?.session
   const cwd = session !== undefined
     ? ctx.workingDirectory.get(session)
@@ -486,6 +484,7 @@ async function saveImages({ ctx, config, payload, prompt, format, verify, signal
       image.verification = await verifyImage({
         baseURL,
         apiKeys,
+        visionModel,
         prompt,
         imageUrl,
         imageBytes: bytes,
@@ -603,7 +602,7 @@ const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 
 编辑：保留什么 + 修改什么 + 参考图角色（主图/风格/元素）+ 一致性要求 + 禁止改变的部分。
 
-## 画廊示例的写法（U1 Pro + U1.6 Lite）
+## 画廊示例的写法（U 系列）
 
 - 城市海报：竖幅 9:16，版画木刻，黑+橘红双色，白底颗粒噪点；主体两座古塔与提线木偶；顶部大标题、右侧竖排城市名、右下角印章；构图饱满。
 - 节气海报：竖版 3:4，清新现代平面设计，轻微复古印刷感；天空蓝+草坡绿+西瓜红；天空留白与分散字母、风筝、细白引导线；底部大号日期排版。
@@ -611,7 +610,7 @@ const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 - 时尚人像：中画幅时尚摄影，中法混血女模特，白缎花饰礼服，T 台走秀，闪光灯，背景虚化，高级时装杂志质感。
 - 简短需求：用户只说“武康路，社交媒体风格，有网感”时，不要硬扩成 500 字；先问平台/比例、是否要文字、想要的色调，再给 2-3 句可执行提示词。
 
-### U1.6 Lite 画廊特点（100 个示例）
+### U 系列画廊补充（100 个示例）
 
 - 摄影 42、插画 32、信息图 26；提示词中位数 367 字，平均 428 字。
 - 摄影：写清机位/镜头、人物姿态、服装道具、光线方向、景深/运动模糊、胶片颗粒和色调。
@@ -630,7 +629,7 @@ const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 - 信息图不要编造数据；数据由用户提供，或明确标注为示意。
 - 编辑时先写“必须保留”，再写“需要改变”；参考图第一张是主图。
 - 简单需求保持简短；海报/信息图/多主体场景才需要结构化长提示词。
-- U1.6 Lite 的摄影/插画/信息图示例普遍较长；这类请求要写足镜头、光线、媒介、文字层级，不要只写一句主题。
+- U 系列画廊的摄影/插画/信息图示例普遍较长；这类请求要写足镜头、光线、媒介、文字层级，不要只写一句主题。
 - 先确认再生成；确认稿要能让用户直接改，不要只给一句“我来优化”。
 
 ## 确认话术
@@ -682,8 +681,8 @@ export function apply(ctx, config) {
       'Use this tool whenever the user asks to generate, create, draw, design, or render an image '
       + '(illustration, poster, cover, icon, infographic, product shot, photo, avatar, visual asset). '
       + 'Prefer it over HTML/CSS/SVG/canvas rendering or web image search; use search only to find existing images. '
-      + 'Generate one or more images from a text prompt with SenseNova U1.6 Lite (sensenova-u1.6-lite). '
-      + 'After saving each image, SenseNova 6.8 Flash (sensenova-6.8-flash) checks it against the prompt and '
+      + 'Generate one or more images from a text prompt with the configured SenseNova U-series image model. '
+      + 'After saving each image, the configured SenseNova Flash-series model checks it against the prompt and '
       + 'reports pass/warn/fail plus issues; a failed check does not discard the image. '
       + 'Use the returned `verification` field; do not read the generated image with the session model. '
       + 'Before calling this tool, load the sensenova-prompt skill and confirm the expanded prompt with the user unless they explicitly said to generate immediately. '
@@ -721,7 +720,7 @@ export function apply(ctx, config) {
       },
       verify: {
         type: 'boolean',
-        description: 'Check each generated image with sensenova-6.8-flash. Omit to use the settings page default.',
+        description: 'Check each generated image with the configured SenseNova Flash-series model. Omit to use the settings page default.',
       },
       output_format: {
         type: 'string',
@@ -744,7 +743,8 @@ export function apply(ctx, config) {
       const prompt = args.prompt.trim()
       if (prompt === '') throw new ToolArgsError(['prompt must not be blank'])
 
-      const selectedModel = DEFAULT_MODEL
+      const selectedModel = String(liveConfig(config, 'model', DEFAULT_MODEL) ?? '').trim() || DEFAULT_MODEL
+      const visionModel = String(liveConfig(config, 'visionModel', DEFAULT_VISION_MODEL) ?? '').trim() || DEFAULT_VISION_MODEL
       const verify = args.verify ?? liveConfig(config, 'verify', true)
       const size = normalizeSize(args.size ?? liveConfig(config, 'size', 'auto'))
       const n = args.n ?? liveConfig(config, 'n', 1)
@@ -798,6 +798,7 @@ export function apply(ctx, config) {
         filename: args.filename,
         baseURL,
         apiKeys: [imageKey, ...apiKeys.filter(key => key !== imageKey)],
+        visionModel,
       })
 
       return {
@@ -815,9 +816,9 @@ export function apply(ctx, config) {
     name: 'sensenova_edit_image',
     description:
       'Use this tool when the user supplies reference images or asks to edit/rewrite an existing image. '
-      + 'Edit or rewrite one or more reference images with SenseNova U1.6 Lite (sensenova-u1.6-lite). '
+      + 'Edit or rewrite one or more reference images with the configured SenseNova U-series image model. '
       + 'Pass 1-5 reference images as public URLs, Base64 data URLs, or local file paths; local paths are read by the plugin, so the session model does not need image input. The first is the primary image. '
-      + 'After saving the result, SenseNova 6.8 Flash (sensenova-6.8-flash) checks it against the edit prompt '
+      + 'After saving the result, the configured SenseNova Flash-series model checks it against the edit prompt '
       + 'and returns a `verification` field. Use that field; do not read the generated image with the session model. '
       + 'Before calling this tool, load the sensenova-prompt skill and confirm the expanded prompt with the user unless they explicitly said to generate immediately. '
       + 'Use this tool for image-to-image editing, style transfer, background replacement, object changes, '
@@ -853,7 +854,7 @@ export function apply(ctx, config) {
       },
       verify: {
         type: 'boolean',
-        description: 'Check the edited image with sensenova-6.8-flash. Omit to use the settings page default.',
+        description: 'Check the edited image with the configured SenseNova Flash-series model. Omit to use the settings page default.',
       },
       output_format: {
         type: 'string',
@@ -894,10 +895,12 @@ export function apply(ctx, config) {
         resolvedReferences.push(await resolveReferenceImage(reference, ctx, exec.agent?.session))
       }
 
+      const selectedModel = String(liveConfig(config, 'model', DEFAULT_MODEL) ?? '').trim() || DEFAULT_MODEL
+      const visionModel = String(liveConfig(config, 'visionModel', DEFAULT_VISION_MODEL) ?? '').trim() || DEFAULT_VISION_MODEL
       const keyPreference = liveConfig(config, 'keyPreference', 'custom')
       const apiKeys = await resolveApiKeys(ctx, apiKeyEnv, keyPreference)
       const body = {
-        model: DEFAULT_MODEL,
+        model: selectedModel,
         images: resolvedReferences.map(imageUrl => ({ image_url: imageUrl })),
         prompt,
         n: 1,
@@ -937,10 +940,11 @@ export function apply(ctx, config) {
         filename: args.filename,
         baseURL,
         apiKeys: [imageKey, ...apiKeys.filter(key => key !== imageKey)],
+        visionModel,
       })
 
       return {
-        model: DEFAULT_MODEL,
+        model: selectedModel,
         prompt,
         size: typeof payload.size === 'string' && payload.size !== '' ? payload.size : size,
         images,

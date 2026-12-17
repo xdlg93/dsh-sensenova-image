@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "SenseNova image",
-    "description": "Generate images with SenseNova U1.6 Lite and check them with sensenova-6.8-flash; the settings page controls size, watermark, and other defaults.",
+    "description": "Generate images with a SenseNova U-series model and check them with a SenseNova Flash-series model; the settings page controls the model, size, watermark, and other defaults.",
     "detail": "docs/DETAIL.md"
   }
 }

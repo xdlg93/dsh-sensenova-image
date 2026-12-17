@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.9
+
+- Describe the image model as **SenseNova U series** and the visual checker as **SenseNova Flash series** instead of naming a specific version in user-facing text.
+- Make the image model and the Flash-series visual-check model configurable in Settings; defaults are `sensenova-u1.6-lite` and `sensenova-6.9-flash`.
+- Use `sensenova-6.9-flash` as the visual checker.
+
 ## 0.5.8
 
 - Add DSH `0.3.0-rc.2` and later 0.3.x to `engines.dsh`, so the installer no longer rejects the plugin on that line.

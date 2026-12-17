@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
     const zh = {
       nav: 'SenseNova 文生图',
       title: 'SenseNova 文生图',
-      intro: '设置默认请求参数。生成后会用 sensenova-6.8-flash 做视觉核对；智能体调用 sensenova_generate_image 时，未显式传入的参数会使用这里的值。',
+      intro: '设置默认请求参数。生成后会用 SenseNova Flash 系列模型做视觉核对；智能体调用 sensenova_generate_image 时，未显式传入的参数会使用这里的值。',
       update: '插件更新',
       updateHint: '无需卸载，直接覆盖安装最新版本；更新期间页面可能重载。',
       updateCurrent: '当前版本',
@@ -74,8 +74,14 @@ window.__ModuleLoader__.load({
       promptExtendHint: '服务端自动润色/扩写提示词；扩写失败时自动使用原始 prompt。与原来的“自动扩写”是同一个参数。',
       selfCorrection: '文字与画质增强（self_correction）',
       selfCorrectionHint: '提升图中文字的准确性和整体画质；默认开启。',
-      verification: '视觉核对（sensenova-6.8-flash）',
-      verificationHint: '默认开启。每张生成图都会调用 sensenova-6.8-flash 检查是否满足提示词；核对失败不影响图片保存。',
+      model: '图片模型（U 系列）',
+      modelHint: '填写模型 ID；默认 U 系列当前版本。',
+      visionModel: '视觉核对模型（Flash 系列）',
+      visionModelHint: '填写模型 ID；默认 Flash 系列当前版本。',
+      modelInvalid: '图片模型不能为空。',
+      visionInvalid: '视觉核对模型不能为空。',
+      verification: '视觉核对（Flash 系列）',
+      verificationHint: '默认开启。每张生成图都会调用 SenseNova Flash 系列模型检查是否满足提示词；核对失败不影响图片保存。',
       format: '输出格式',
       formatHint: 'PNG 无损、体积较大；JPEG / WebP 体积更小，适合网页和分享。',
       outputDir: '保存目录',
@@ -99,7 +105,7 @@ window.__ModuleLoader__.load({
     const en = {
       nav: 'SenseNova image',
       title: 'SenseNova image',
-      intro: 'Set the default request parameters. Each generated image is checked with sensenova-6.8-flash; when an agent calls sensenova_generate_image without an explicit value, the value here is used.',
+      intro: 'Set the default request parameters. Each generated image is checked with a SenseNova Flash-series model; when an agent calls sensenova_generate_image without an explicit value, the value here is used.',
       update: 'Plugin update',
       updateHint: 'Update in place to the latest version without uninstalling; the page may reload during the update.',
       updateCurrent: 'Current version',
@@ -161,8 +167,14 @@ window.__ModuleLoader__.load({
       promptExtendHint: 'The provider polishes/expands the prompt automatically and falls back to the original prompt if expansion fails. This is the same parameter as the previous auto-extend.',
       selfCorrection: 'Text and quality enhancement (self_correction)',
       selfCorrectionHint: 'Improves text accuracy and overall image quality; on by default.',
-      verification: 'Visual check (sensenova-6.8-flash)',
-      verificationHint: 'On by default. Each generated image is checked against the prompt with sensenova-6.8-flash; a failed check does not discard the image.',
+      model: 'Image model (U series)',
+      modelHint: 'Model ID; defaults to the current U-series model.',
+      visionModel: 'Visual-check model (Flash series)',
+      visionModelHint: 'Model ID; defaults to the current Flash-series model.',
+      modelInvalid: 'The image model must not be blank.',
+      visionInvalid: 'The visual-check model must not be blank.',
+      verification: 'Visual check (Flash series)',
+      verificationHint: 'On by default. Each generated image is checked against the prompt with a SenseNova Flash-series model; a failed check does not discard the image.',
       format: 'Output format',
       formatHint: 'PNG is lossless and larger; JPEG and WebP are smaller for the web and sharing.',
       outputDir: 'Save directory',
@@ -543,6 +555,18 @@ window.__ModuleLoader__.load({
       const save = async () => {
         if (!writable || busy) return
         const next = { ...current }
+        next.model = String(next.model ?? '').trim()
+        if (next.model === '') {
+          setStatus('error')
+          setError(t('invalid') + t('modelInvalid'))
+          return
+        }
+        next.visionModel = String(next.visionModel ?? '').trim()
+        if (next.visionModel === '') {
+          setStatus('error')
+          setError(t('invalid') + t('visionInvalid'))
+          return
+        }
         const size = validateSize(next.size)
         if (size === null) {
           setStatus('error')
@@ -564,7 +588,7 @@ window.__ModuleLoader__.load({
         }
         next.outputDir = String(next.outputDir ?? '').trim() || 'generated-images'
         const ops = []
-        for (const key of ['size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
+        for (const key of ['model', 'visionModel', 'size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
           if (next[key] !== value[key]) ops.push({ op: 'set', path: [key], value: next[key] })
         }
         if (ops.length === 0) {
@@ -743,6 +767,20 @@ window.__ModuleLoader__.load({
             keyPreferenceNotice !== '' ? h('div', { className: 'sn-mini-hint' }, keyPreferenceNotice) : null,
             !keyConfigured ? h('div', { className: 'sn-mini-hint' }, t('keyPreferenceNoCustom')) : null,
           )),
+          row(t('model'), t('modelHint'), h('input', {
+            className: 'sn-input',
+            value: current.model ?? '',
+            disabled: !writable || busy,
+            placeholder: 'sensenova-u1.6-lite',
+            onChange: event => set('model', event.target.value),
+          })),
+          row(t('visionModel'), t('visionModelHint'), h('input', {
+            className: 'sn-input',
+            value: current.visionModel ?? '',
+            disabled: !writable || busy,
+            placeholder: 'sensenova-6.9-flash',
+            onChange: event => set('visionModel', event.target.value),
+          })),
           row(t('verification'), t('verificationHint'), h(Toggle, {
             checked: verify,
             disabled: !writable || busy,
