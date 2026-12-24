@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.10
+
+- Relax `engines.dsh` to `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`, covering DSH 0.4.x up to `<0.5.0` without claiming 0.5.0.
+- Semver-verified against `0.4.0-alpha.1`, `0.4.0`, and `0.4.9`; the plugin already runs on DSH `0.4.0-alpha.1`, and this release changes only the compatibility declaration.
+
 ## 0.5.9
 
 - Describe the image model as **SenseNova U series** and the visual checker as **SenseNova Flash series** instead of naming a specific version in user-facing text.

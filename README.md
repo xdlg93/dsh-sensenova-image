@@ -61,14 +61,14 @@ This is a prompt-level default, not a hard tool lock. An explicit user instructi
    `https://xdlg93.github.io/dsh-sensenova-image/index.json`
 
    Mirrors: `https://cdn.jsdelivr.net/gh/xdlg93/dsh-sensenova-image@main/docs/index.json` and `https://raw.githubusercontent.com/xdlg93/dsh-sensenova-image/main/docs/index.json`. The CDN and raw mirrors can lag briefly.
-4. Search for `sensenova` and install version `0.5.9` (or an older version from the Versions list).
+4. Search for `sensenova` and install version `0.5.10` (or an older version from the Versions list).
 
 The API key is read from the `SENSENOVA_API_KEY` credential reference by default. You can also save a custom key on **Settings → SenseNova 文生图**: it is stored in the DSH credential store and takes precedence; clear it to fall back to `SENSENOVA_API_KEY`. The same key is used for the U-series image model and the Flash-series visual check.
 
 ## Install manually from Git
 
 ```sh
-dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.5.9'
+dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.5.10'
 ```
 
 For a monorepo the plugin manager uses the package directory; this repository keeps the package at the root.
@@ -122,6 +122,7 @@ Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-f
 
 ## Versions
 
+- `0.5.10` — relax `engines.dsh` to include DSH 0.4.x up to `<0.5.0`; semver-verified, no runtime API changes.
 - `0.5.9` — use generic U-series/Flash-series descriptions, add a configurable image model and a single configurable Flash-series visual-check model, and default the checker to `sensenova-6.9-flash`.
 - `0.5.8` — support DSH `0.3.0-rc.2`/0.3.x while keeping 0.2.x with a `listBundles` compatibility fallback; rename the settings page to SenseNova 文生图.
 - `0.5.7` — fix the in-plugin updater for the current DSH `listBundles(options)` signature; document the release process.
@@ -141,7 +142,7 @@ Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-f
 - `0.2.0` — Fast model + settings page.
 - `0.1.0` — initial Lite-only tool.
 
-All eighteen are preserved as Git tags (`v0.1.0` … `v0.5.9`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2`.
+All nineteen are preserved as Git tags (`v0.1.0` … `v0.5.10`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`.
 
 ## Local directory (`link:`) installs
 
@@ -156,7 +157,7 @@ node --check index.js
 node --check client.js
 ```
 
-`engines.dsh` is `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2`.
+`engines.dsh` is `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`, which covers 0.2.2-rc.5 through 0.4.x but not 0.5.0.
 
 ## License
 
