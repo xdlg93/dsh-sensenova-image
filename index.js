@@ -32,9 +32,12 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 300_000
 const DEFAULT_DECISION_TIMEOUT_MS = 120_000
 const TOOL_TIMEOUT_MS = 480_000
 const DECISION_TOOL_TIMEOUT_MS = 180_000
+const CHECKED_TOOL_TIMEOUT_MS = 1_200_000
 const VISION_TIMEOUT_MS = 60_000
 const DEFAULT_DECISION_PASS_THRESHOLD = 0.85
 const DEFAULT_DECISION_FAIL_THRESHOLD = 0.15
+const DEFAULT_VERIFY_MODE = 'both'
+const DEFAULT_REPAIR_ROUNDS = 1
 const MAX_IMAGES = 4
 const MAX_REFERENCE_IMAGES = 5
 const MAX_DECISION_IMAGES = 4
@@ -68,6 +71,8 @@ export const Config = z.object({
   keyPreference: z.string().default('default').volatile(),
   decisionPassThreshold: z.number().min(0).max(1).default(DEFAULT_DECISION_PASS_THRESHOLD).volatile(),
   decisionFailThreshold: z.number().min(0).max(1).default(DEFAULT_DECISION_FAIL_THRESHOLD).volatile(),
+  verifyMode: z.string().default(DEFAULT_VERIFY_MODE).volatile(),
+  repairRounds: z.number().step(1).min(0).max(2).default(DEFAULT_REPAIR_ROUNDS).volatile(),
   size: z.string().default('auto').volatile(),
   n: z.number().step(1).min(1).max(MAX_IMAGES).default(1).volatile(),
   watermark: z.boolean().default(false).volatile(),
@@ -775,6 +780,121 @@ function decisionThresholds(config, args) {
   return { pass, fail }
 }
 
+/**
+ * Run one Decision image acceptance pass: build the noul checklist, prepare
+ * images, call the Decision endpoint, and apply the configured thresholds.
+ */
+function prepareImageCheckQuestions(checks) {
+  const checkItems = Array.isArray(checks) ? checks : []
+  if (checkItems.length === 0) throw new ToolArgsError(['checks must contain at least one item'])
+  const questions = []
+  const definitions = []
+  for (const [index, check] of checkItems.entries()) {
+    if (check === null || typeof check !== 'object') {
+      throw new ToolArgsError([`checks[${index}] must be an object`])
+    }
+    const name = typeof check.name === 'string' ? check.name.trim() : ''
+    const instruction = typeof check.instruction === 'string' ? check.instruction.trim() : ''
+    if (name === '' || instruction === '') {
+      throw new ToolArgsError([`checks[${index}] requires name and instruction`])
+    }
+    const question = { name, type: 'noul', instructions: instruction }
+    if (check.criteria !== undefined) question.criteria = check.criteria
+    questions.push(question)
+    definitions.push({
+      name,
+      instruction,
+      critical: check.critical !== false,
+      repair: typeof check.repair === 'string' && check.repair.trim() !== '' ? check.repair.trim() : undefined,
+    })
+  }
+  return { questionMap: decisionQuestionsObject(questions), definitions }
+}
+
+async function runImageDecisionCheck({
+  ctx,
+  config,
+  apiKeyEnv,
+  decisionEndpointURL,
+  decisionTimeoutMs,
+  image,
+  references = [],
+  prompt,
+  checks,
+  thresholds,
+  signal,
+  session,
+  toolName,
+}) {
+  const { questionMap, definitions } = prepareImageCheckQuestions(checks)
+  const imageEntries = [
+    { id: 'img_0', image },
+    ...references.map((reference, index) => ({ id: `img_${index + 1}`, image: reference })),
+  ]
+  const preparedImages = await prepareDecisionImages(imageEntries, ctx, session, signal)
+  const stateLines = ['Image <asset:img_0> is the image under review.']
+  if (references.length > 0) {
+    stateLines.push(`Reference images: ${references.map((_reference, index) => `<asset:img_${index + 1}>`).join(', ')}.`)
+  }
+  if (typeof prompt === 'string' && prompt.trim() !== '') {
+    stateLines.push(`Original requirement: ${prompt.trim()}`)
+  }
+  const decisionModel = String(liveConfig(config, 'decisionModel', DEFAULT_DECISION_MODEL) ?? '').trim() || DEFAULT_DECISION_MODEL
+  const keyPreference = liveConfig(config, 'keyPreference', 'custom')
+  const apiKeys = await resolveApiKeys(ctx, apiKeyEnv, keyPreference, toolName)
+  const request = { model: decisionModel, state: stateLines.join('\n'), questions: questionMap }
+  const result = await requestDecision({
+    endpoint: decisionEndpointURL,
+    apiKeys,
+    request,
+    images: preparedImages,
+    signal,
+    timeoutMs: decisionTimeoutMs,
+    toolName,
+  })
+  if (result.apiKey !== apiKeys[0]) await rememberDecisionKey(ctx, result.apiKey, apiKeyEnv)
+  const payload = result.payload
+  const checked = []
+  for (const definition of definitions) {
+    const answer = payload.answers?.[definition.name]
+    if (answer === null || answer === undefined || answer.type !== 'noul' || typeof answer.noul !== 'number') {
+      throw new Error(`${toolName}: the API returned no noul answer for "${definition.name}"`)
+    }
+    const probability = answer.noul
+    const status = probability >= thresholds.pass ? 'pass' : probability <= thresholds.fail ? 'fail' : 'warn'
+    checked.push({
+      name: definition.name,
+      instruction: definition.instruction,
+      critical: definition.critical,
+      probability,
+      status,
+    })
+  }
+  const failed = checked.filter(check => check.status === 'fail').map(check => check.name)
+  const uncertain = checked.filter(check => check.status === 'warn').map(check => check.name)
+  const overall = checked.some(check => check.status === 'fail' && check.critical)
+    ? 'fail'
+    : (checked.some(check => check.status !== 'pass') ? 'warn' : 'pass')
+  const repairByName = new Map(definitions.map(definition => [definition.name, definition.repair]))
+  const failedChecks = checked.filter(check => check.status === 'fail')
+  const repairInstructions = failedChecks.length === 0
+    ? undefined
+    : `Keep everything else unchanged. Update the image so these failed checks become true: ${failedChecks.map((check, index) => `(${index + 1}) ${repairByName.get(check.name) ?? check.instruction}`).join('; ')}`
+  return {
+    model: typeof payload.model === 'string' && payload.model !== '' ? payload.model : decisionModel,
+    overall,
+    checks: checked,
+    failed,
+    uncertain,
+    ...(repairInstructions === undefined ? {} : { repairInstructions }),
+    thresholds,
+    usage: {
+      input_tokens: Number(payload.usage?.input_tokens ?? 0),
+      output_tokens: Number(payload.usage?.output_tokens ?? 0),
+    },
+  }
+}
+
 /** Extract the JSON verdict from a vision reply, tolerating code fences and prose. */
 function parseVerdict(content) {
   const text = typeof content === 'string' ? content.trim() : ''
@@ -1112,6 +1232,82 @@ function renderCheckResult(_args, value) {
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
+const CHECKED_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    model: { type: 'string', required: true },
+    prompt: { type: 'string', required: true },
+    size: { type: 'string', required: true },
+    verifyMode: { type: 'string', required: true, enum: ['flash', 'decision', 'both'] },
+    accepted: { type: 'boolean', required: true },
+    image: {
+      type: 'object',
+      additionalProperties: false,
+      required: true,
+      properties: {
+        path: { type: 'string', required: true },
+        bytes: { type: 'integer', required: true },
+        markdown: { type: 'string', required: true },
+        url: { type: 'string' },
+        verification: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            model: { type: 'string', required: true },
+            status: { type: 'string', required: true, enum: ['pass', 'warn', 'fail', 'error'] },
+            summary: { type: 'string' },
+            issues: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+    },
+    decision: { ...CHECK_OUTPUT_SCHEMA },
+    rounds: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          round: { type: 'integer', required: true },
+          image: { type: 'string', required: true },
+          overall: { type: 'string', required: true, enum: ['pass', 'warn', 'fail'] },
+          failed: { type: 'array', required: true, items: { type: 'string' } },
+          uncertain: { type: 'array', required: true, items: { type: 'string' } },
+        },
+      },
+    },
+  },
+}
+
+function renderCheckedResult(_args, value) {
+  const lines = [
+    `SenseNova checked generation (${value.verifyMode}): ${value.accepted ? 'accepted' : 'not accepted'}.`,
+    `- ${value.image.path} (${value.image.bytes} bytes)`,
+  ]
+  if (value.image.url !== undefined) lines.push(`  Temporary URL (24h): ${value.image.url}`)
+  if (value.image.verification !== undefined) {
+    lines.push(`  Flash visual check (${value.image.verification.model}): ${value.image.verification.status} — ${value.image.verification.summary ?? ''}`)
+  }
+  if (value.verifyMode !== 'flash' && value.decision !== undefined) {
+    lines.push(`Decision image check: ${value.decision.overall} (pass >= ${formatNumber(value.decision.thresholds.pass, 2)}, fail <= ${formatNumber(value.decision.thresholds.fail, 2)}).`)
+    for (const check of value.decision.checks ?? []) {
+      lines.push(`- ${check.name} [${check.status}]${check.critical ? ' critical' : ''}: probability ${formatNumber(check.probability)} — ${check.instruction}`)
+    }
+    if (value.decision.failed.length > 0) lines.push(`Failed checks: ${value.decision.failed.join(', ')}`)
+    if (value.decision.uncertain.length > 0) lines.push(`Uncertain checks: ${value.decision.uncertain.join(', ')}`)
+    if (value.decision.repairInstructions !== undefined) lines.push(`Remaining repair instructions: ${value.decision.repairInstructions}`)
+    lines.push(`Decision tokens: input ${value.decision.usage.input_tokens}, output ${value.decision.usage.output_tokens}.`)
+  } else if (value.verifyMode === 'flash') {
+    lines.push('Decision image check: skipped (verifyMode=flash).')
+  }
+  for (const attempt of value.rounds) {
+    lines.push(`Attempt ${attempt.round}: ${attempt.overall}${attempt.failed.length > 0 ? `; failed: ${attempt.failed.join(', ')}` : ''}${attempt.uncertain.length > 0 ? `; uncertain: ${attempt.uncertain.join(', ')}` : ''}`)
+  }
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
 const PROMPT_SKILL_NAME = 'sensenova-prompt'
 const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 
@@ -1130,7 +1326,7 @@ const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 3. 缺少关键信息时，先补全或提出 1-3 个关键问题；不要凭空编造品牌、人物、数据或精确文字。
 4. 给用户一份确认稿：画面目标、建议提示词、需要确认的选项。
 5. 默认先给确认稿；只有用户明确说“直接生成”或“不用确认”时才跳过确认。用户说“帮我生成”不等于“直接生成”。
-6. 生成后用插件返回的 verification 做核对；不要用会话模型读图。有明确验收项时再用 sensenova_check_image 逐项验收；失败项可由 agent 调用 sensenova_edit_image 修复。
+6. 生成后用插件返回的 verification 做核对；不要用会话模型读图。有明确验收项时用 sensenova_check_image 逐项验收，或直接用 sensenova_generate_checked 做“生成→Decision 验收→自动修复→复验”；失败项也可由 agent 调用 sensenova_edit_image 修复。
 
 ## 九维清单
 
@@ -1204,7 +1400,7 @@ const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 
 const IMAGE_POLICY_TEXT = `## Image generation policy
 
-When the user asks to generate, create, draw, design, or render an image — including illustrations, posters, covers, icons, infographics, product shots, photos, avatars, or visual assets — call \`sensenova_generate_image\` first. If the user supplies reference images or asks to edit/rewrite an existing image, call \`sensenova_edit_image\` instead. Do not substitute HTML/CSS/SVG/canvas rendering or a web image search for a generation request unless the user explicitly asks for HTML/vector code, or the image tool is unavailable or fails. Use web search only to find existing images or references, not to fulfill a request to create one. For a web page or UI, use the appropriate frontend/HTML workflow; for an image asset or a visual to be placed into a page, use this tool. Posters and infographics with text should use this tool too; only use HTML when the user asks for editable HTML. If no API key is configured or the tool fails, say so and ask how to proceed instead of silently switching to HTML or search. After a SenseNova image tool returns, use its \`verification\` field for the visual check. Do not call \`read_image\` or another image-reading tool on the generated file with the session model; the session model may not accept images. Only read the image again if the user explicitly asks and the current model supports image input. For \`sensenova_edit_image\`, pass reference images as public URLs, data URLs, or local file paths; the plugin reads local paths, so the session model does not need image input. Before calling a SenseNova image tool, load the \`sensenova-prompt\` skill. For a new image request, check the prompt against its nine-dimension checklist; if key details are missing, present the completed prompt and ask the user to confirm or edit it, then generate. Do not call the image tool before that confirmation unless the user explicitly says '直接生成' or '不用确认'. For structured judgments — intent routing, tool selection, quality scoring, true/false requirement checks, or image localization — use \`sensenova_decision\` or \`sensenova_check_image\`; these return probabilities and coordinates, not free-form text or generated images.`
+When the user asks to generate, create, draw, design, or render an image — including illustrations, posters, covers, icons, infographics, product shots, photos, avatars, or visual assets — call \`sensenova_generate_image\` first. If the user supplies reference images or asks to edit/rewrite an existing image, call \`sensenova_edit_image\` instead. Do not substitute HTML/CSS/SVG/canvas rendering or a web image search for a generation request unless the user explicitly asks for HTML/vector code, or the image tool is unavailable or fails. Use web search only to find existing images or references, not to fulfill a request to create one. For a web page or UI, use the appropriate frontend/HTML workflow; for an image asset or a visual to be placed into a page, use this tool. Posters and infographics with text should use this tool too; only use HTML when the user asks for editable HTML. If no API key is configured or the tool fails, say so and ask how to proceed instead of silently switching to HTML or search. After a SenseNova image tool returns, use its \`verification\` field for the visual check. Do not call \`read_image\` or another image-reading tool on the generated file with the session model; the session model may not accept images. Only read the image again if the user explicitly asks and the current model supports image input. For \`sensenova_edit_image\`, pass reference images as public URLs, data URLs, or local file paths; the plugin reads local paths, so the session model does not need image input. Before calling a SenseNova image tool, load the \`sensenova-prompt\` skill. For a new image request, check the prompt against its nine-dimension checklist; if key details are missing, present the completed prompt and ask the user to confirm or edit it, then generate. Do not call the image tool before that confirmation unless the user explicitly says '直接生成' or '不用确认'. For structured judgments — intent routing, tool selection, quality scoring, true/false requirement checks, or image localization — use \`sensenova_decision\` or \`sensenova_check_image\`; these return probabilities and coordinates, not free-form text or generated images. For automatic verification/repair use \`sensenova_generate_checked\`; its verifyMode defaults to the Settings value (flash, decision, or both), and checks are required for decision/both.`
 
 export function apply(ctx, config) {
   const baseURL = textConfig(config, 'baseURL', DEFAULT_BASE_URL)
@@ -1644,6 +1840,7 @@ export function apply(ctx, config) {
             instruction: { type: 'string', required: true, description: 'A yes/no statement or condition to verify.' },
             critical: { type: 'boolean', description: 'Defaults to true; set false for optional/nice-to-have checks.' },
             criteria: { type: 'json', description: 'Optional noul criteria object with nonempty true and false descriptions.' },
+            repair: { type: 'string', description: 'Optional targeted edit instruction to use when this check fails.' },
           },
         },
       },
@@ -1676,87 +1873,318 @@ export function apply(ctx, config) {
       const checkItems = Array.isArray(args.checks) ? args.checks : []
       if (checkItems.length === 0) throw new ToolArgsError(['checks must contain at least one item'])
       const thresholds = decisionThresholds(config, args)
-      const questions = []
-      const definitions = []
-      for (const [index, check] of checkItems.entries()) {
-        if (check === null || typeof check !== 'object') {
-          throw new ToolArgsError([`checks[${index}] must be an object`])
-        }
-        const name = typeof check.name === 'string' ? check.name.trim() : ''
-        const instruction = typeof check.instruction === 'string' ? check.instruction.trim() : ''
-        if (name === '' || instruction === '') {
-          throw new ToolArgsError([`checks[${index}] requires name and instruction`])
-        }
-        const question = { name, type: 'noul', instructions: instruction }
-        if (check.criteria !== undefined) question.criteria = check.criteria
-        questions.push(question)
-        definitions.push({ name, instruction, critical: check.critical !== false })
-      }
-      const questionMap = decisionQuestionsObject(questions)
-      const imageEntries = [
-        { id: 'img_0', image },
-        ...references.map((reference, index) => ({ id: `img_${index + 1}`, image: reference })),
-      ]
-      const preparedImages = await prepareDecisionImages(imageEntries, ctx, exec.agent?.session, exec.signal)
-      const stateLines = ['Image <asset:img_0> is the image under review.']
-      if (references.length > 0) {
-        stateLines.push(`Reference images: ${references.map((_reference, index) => `<asset:img_${index + 1}>`).join(', ')}.`)
-      }
-      if (typeof args.prompt === 'string' && args.prompt.trim() !== '') {
-        stateLines.push(`Original requirement: ${args.prompt.trim()}`)
-      }
-      const decisionModel = String(liveConfig(config, 'decisionModel', DEFAULT_DECISION_MODEL) ?? '').trim() || DEFAULT_DECISION_MODEL
-      const keyPreference = liveConfig(config, 'keyPreference', 'custom')
-      const apiKeys = await resolveApiKeys(ctx, apiKeyEnv, keyPreference, 'sensenova_check_image')
-      const request = { model: decisionModel, state: stateLines.join('\n'), questions: questionMap }
-      const result = await requestDecision({
-        endpoint: decisionEndpointURL,
-        apiKeys,
-        request,
-        images: preparedImages,
+      return await runImageDecisionCheck({
+        ctx,
+        config,
+        apiKeyEnv,
+        decisionEndpointURL,
+        decisionTimeoutMs,
+        image,
+        references,
+        prompt: args.prompt,
+        checks: checkItems,
+        thresholds,
         signal: exec.signal,
-        timeoutMs: decisionTimeoutMs,
+        session: exec.agent?.session,
         toolName: 'sensenova_check_image',
       })
-      if (result.apiKey !== apiKeys[0]) await rememberDecisionKey(ctx, result.apiKey, apiKeyEnv)
-      const payload = result.payload
-      const checks = []
-      for (const definition of definitions) {
-        const answer = payload.answers?.[definition.name]
-        if (answer === null || answer === undefined || answer.type !== 'noul' || typeof answer.noul !== 'number') {
-          throw new Error(`sensenova_check_image: the API returned no noul answer for "${definition.name}"`)
-        }
-        const probability = answer.noul
-        const status = probability >= thresholds.pass ? 'pass' : probability <= thresholds.fail ? 'fail' : 'warn'
-        checks.push({
-          name: definition.name,
-          instruction: definition.instruction,
-          critical: definition.critical,
-          probability,
-          status,
-        })
-      }
-      const failed = checks.filter(check => check.status === 'fail').map(check => check.name)
-      const uncertain = checks.filter(check => check.status === 'warn').map(check => check.name)
-      const overall = checks.some(check => check.status === 'fail' && check.critical)
-        ? 'fail'
-        : (checks.some(check => check.status !== 'pass') ? 'warn' : 'pass')
-      const failedChecks = checks.filter(check => check.status === 'fail')
-      const repairInstructions = failedChecks.length === 0
-        ? undefined
-        : `Keep everything else unchanged and fix only these failed requirements: ${failedChecks.map((check, index) => `(${index + 1}) ${check.instruction}`).join('; ')}`
-      return {
-        model: typeof payload.model === 'string' && payload.model !== '' ? payload.model : decisionModel,
-        overall,
-        checks,
-        failed,
-        uncertain,
-        ...(repairInstructions === undefined ? {} : { repairInstructions }),
-        thresholds,
-        usage: {
-          input_tokens: Number(payload.usage?.input_tokens ?? 0),
-          output_tokens: Number(payload.usage?.output_tokens ?? 0),
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'sensenova_generate_checked',
+    description:
+      'Generate exactly one image with the configured SenseNova U-series model and verify it according to verifyMode: '
+      + '"flash" runs only the Flash-series visual check; "decision" runs the Decision checklist and automatically repairs '
+      + 'failed checks; "both" runs Decision acceptance/repair and then a final Flash-series visual check. '
+      + 'verifyMode defaults to the Settings default verification mode. '
+      + 'For decision/both, checks is required: each item is a noul check with a unique name and instruction; mark non-critical '
+      + 'items with critical=false, and optionally provide a repair edit instruction. Derive checks from the user requirements '
+      + '(the sensenova-prompt skill can help). Repair uses the generated image as the primary reference and fixes only failed checks '
+      + 'for up to maxRepairRounds (default from Settings repair rounds, max 2). '
+      + 'Flash mode returns image.verification and skips Decision; both mode accepts only when the final Decision and final Flash check pass. '
+      + 'When a Decision loop stops before acceptance, the best attempt is returned with accepted=false and remaining repair instructions.',
+    parameters: {
+      prompt: {
+        type: 'string',
+        required: true,
+        description: 'Image description. Chinese and English are both supported.',
+      },
+      checks: {
+        type: 'array',
+        description: 'Decision checklist items (required for verifyMode decision/both; ignored for flash). Each item becomes a noul question; critical items control the overall result.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            name: { type: 'string', required: true },
+            instruction: { type: 'string', required: true, description: 'A yes/no statement or condition to verify.' },
+            critical: { type: 'boolean', description: 'Defaults to true; set false for optional checks.' },
+            criteria: { type: 'json', description: 'Optional noul criteria object with nonempty true and false descriptions.' },
+            repair: { type: 'string', description: 'Optional targeted edit instruction to use when this check fails.' },
+          },
         },
+      },
+      maxRepairRounds: {
+        type: 'integer',
+        description: 'Automatic repair rounds: 0-2; defaults to the Settings repair-rounds value (default 1). Each round costs one image edit and one Decision check.',
+      },
+      verifyMode: {
+        type: 'string',
+        enum: ['flash', 'decision', 'both'],
+        description: 'Verification mode: flash (Flash check only), decision (Decision checklist + repair), or both. Omit to use the Settings default.',
+      },
+      size: {
+        type: 'string',
+        description: 'Output size: "auto" (default), "2K", "4K", or WIDTHxHEIGHT. Omit to use the settings page default.',
+      },
+      watermark: {
+        type: 'boolean',
+        description: 'Add the provider watermark. Omit to use the settings page default.',
+      },
+      prompt_extend: {
+        type: 'boolean',
+        description: 'Automatically polish/expand the prompt. Omit to use the settings page default.',
+      },
+      self_correction: {
+        type: 'boolean',
+        description: 'Improve text accuracy and overall image quality. Omit to use the settings page default.',
+      },
+      passThreshold: {
+        type: 'number',
+        description: 'Decision check pass threshold (0-1). Omit to use the settings default.',
+      },
+      failThreshold: {
+        type: 'number',
+        description: 'Decision check fail threshold (0-1). Omit to use the settings default.',
+      },
+      output_format: {
+        type: 'string',
+        enum: ['png', 'jpeg', 'webp'],
+        description: 'Saved image format. Omit to use the settings page default.',
+      },
+      filename: {
+        type: 'string',
+        description: 'Optional base name for saved files; the extension and a uniqueness suffix are added automatically.',
+      },
+    },
+    output: {
+      schema: CHECKED_OUTPUT_SCHEMA,
+      render: renderCheckedResult,
+    },
+    timeoutMs: CHECKED_TOOL_TIMEOUT_MS,
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      const prompt = args.prompt.trim()
+      if (prompt === '') throw new ToolArgsError(['prompt must not be blank'])
+      const configuredMode = String(liveConfig(config, 'verifyMode', DEFAULT_VERIFY_MODE) ?? '').trim().toLowerCase()
+      const verifyMode = args.verifyMode ?? configuredMode
+      if (!['flash', 'decision', 'both'].includes(verifyMode)) {
+        throw new ToolArgsError(['verifyMode must be flash, decision, or both'])
+      }
+      const needsDecision = verifyMode !== 'flash'
+      const needsFlash = verifyMode !== 'decision'
+      const checkItems = Array.isArray(args.checks) ? args.checks : []
+      if (needsDecision) prepareImageCheckQuestions(checkItems)
+      const thresholds = needsDecision ? decisionThresholds(config, args) : undefined
+      const rawRepairRounds = args.maxRepairRounds ?? liveConfig(config, 'repairRounds', DEFAULT_REPAIR_ROUNDS)
+      const maxRepairRounds = Number(rawRepairRounds)
+      if (!Number.isInteger(maxRepairRounds) || maxRepairRounds < 0 || maxRepairRounds > 2) {
+        throw new ToolArgsError(['maxRepairRounds must be an integer from 0 to 2'])
+      }
+      const size = normalizeSize(args.size ?? liveConfig(config, 'size', 'auto'))
+      const n = 1
+      const format = args.output_format ?? liveConfig(config, 'output_format', 'png')
+      if (!Object.hasOwn(OUTPUT_FORMATS, format)) {
+        throw new ToolArgsError(['output_format must be png, jpeg, or webp'])
+      }
+      const selectedModel = String(liveConfig(config, 'model', DEFAULT_MODEL) ?? '').trim() || DEFAULT_MODEL
+      const visionModel = String(liveConfig(config, 'visionModel', DEFAULT_VISION_MODEL) ?? '').trim() || DEFAULT_VISION_MODEL
+      const keyPreference = liveConfig(config, 'keyPreference', 'custom')
+      const watermark = args.watermark ?? liveConfig(config, 'watermark', false)
+      const promptExtend = args.prompt_extend ?? liveConfig(config, 'prompt_extend', true)
+      const selfCorrection = args.self_correction ?? liveConfig(config, 'self_correction', true)
+      const session = exec.agent?.session
+
+      const requestGeneration = async (path, body) => {
+        const keys = await resolveApiKeys(ctx, apiKeyEnv, keyPreference, 'sensenova_generate_checked')
+        const response = await requestImages({
+          baseURL,
+          apiKeys: keys,
+          path,
+          body,
+          signal: exec.signal,
+          timeoutMs: requestTimeoutMs,
+        })
+        if (response.apiKey !== keys[0]) await rememberDecisionKey(ctx, response.apiKey, apiKeyEnv)
+        return response
+      }
+
+      const generation = await requestGeneration('/images/generations', {
+        model: selectedModel,
+        prompt,
+        n,
+        size,
+        output_format: format,
+        response_format: 'url',
+        watermark,
+        prompt_extend: promptExtend,
+        self_correction: selfCorrection,
+      })
+      const initialPayload = generation.payload
+      let currentSize = typeof initialPayload.size === 'string' && initialPayload.size !== '' ? initialPayload.size : size
+      const initialImages = await saveImages({
+        ctx,
+        config,
+        payload: initialPayload,
+        prompt,
+        format,
+        verify: false,
+        signal: exec.signal,
+        agent: exec.agent,
+        filename: args.filename,
+        baseURL,
+        apiKeys: [generation.apiKey],
+        visionModel,
+      })
+      if (initialImages.length !== 1) throw new Error('sensenova_generate_checked: the API returned an unexpected number of images')
+      let currentImage = initialImages[0]
+      let attempts = []
+      let bestImage = currentImage
+      let bestSize = currentSize
+      let decisionResult
+      if (needsDecision) {
+        let currentCheck = await runImageDecisionCheck({
+          ctx,
+          config,
+          apiKeyEnv,
+          decisionEndpointURL,
+          decisionTimeoutMs,
+          image: currentImage.path,
+          references: [],
+          prompt,
+          checks: checkItems,
+          thresholds,
+          signal: exec.signal,
+          session,
+          toolName: 'sensenova_generate_checked',
+        })
+        attempts = [{ round: 0, image: currentImage, size: currentSize, check: currentCheck }]
+        let round = 0
+        while (currentCheck.failed.length > 0 && round < maxRepairRounds) {
+          round += 1
+          const repairPrompt = `${prompt}\n\n${currentCheck.repairInstructions ?? 'Keep everything else unchanged and fix only the failed requirements.'}`
+          const reference = typeof currentImage.url === 'string' && currentImage.url !== ''
+            ? currentImage.url
+            : `data:${OUTPUT_FORMATS[format]};base64,${(await readFile(currentImage.path)).toString('base64')}`
+          const edited = await requestGeneration('/images/edits', {
+            model: selectedModel,
+            images: [{ image_url: reference }],
+            prompt: repairPrompt,
+            n,
+            size,
+            output_format: format,
+            response_format: 'url',
+            watermark,
+            prompt_extend: promptExtend,
+            self_correction: selfCorrection,
+          })
+          const editedPayload = edited.payload
+          currentSize = typeof editedPayload.size === 'string' && editedPayload.size !== '' ? editedPayload.size : currentSize
+          const editedImages = await saveImages({
+            ctx,
+            config,
+            payload: editedPayload,
+            prompt,
+            format,
+            verify: false,
+            signal: exec.signal,
+            agent: exec.agent,
+            filename: args.filename,
+            baseURL,
+            apiKeys: [edited.apiKey],
+            visionModel,
+          })
+          if (editedImages.length !== 1) throw new Error('sensenova_generate_checked: the edit API returned an unexpected number of images')
+          currentImage = editedImages[0]
+          currentCheck = await runImageDecisionCheck({
+            ctx,
+            config,
+            apiKeyEnv,
+            decisionEndpointURL,
+            decisionTimeoutMs,
+            image: currentImage.path,
+            references: [],
+            prompt,
+            checks: checkItems,
+            thresholds,
+            signal: exec.signal,
+            session,
+            toolName: 'sensenova_generate_checked',
+          })
+          attempts.push({ round, image: currentImage, size: currentSize, check: currentCheck })
+        }
+        const score = attempt => {
+          const criticalFails = attempt.check.checks.filter(check => check.critical && check.status === 'fail').length
+          const uncertain = attempt.check.uncertain.length
+          const totalProbability = attempt.check.checks.reduce((sum, check) => sum + check.probability, 0)
+          return { criticalFails, fails: attempt.check.failed.length, uncertain, totalProbability }
+        }
+        const better = (left, right) => {
+          const a = score(left)
+          const b = score(right)
+          if (a.criticalFails !== b.criticalFails) return a.criticalFails < b.criticalFails
+          if (a.fails !== b.fails) return a.fails < b.fails
+          if (a.uncertain !== b.uncertain) return a.uncertain < b.uncertain
+          return a.totalProbability > b.totalProbability
+        }
+        let best = attempts[0]
+        for (const attempt of attempts.slice(1)) {
+          if (better(attempt, best)) best = attempt
+        }
+        bestImage = best.image
+        bestSize = best.size ?? currentSize
+        decisionResult = best.check
+      }
+      if (needsFlash) {
+        const verifyKeys = await resolveApiKeys(ctx, apiKeyEnv, keyPreference, 'sensenova_generate_checked')
+        const finalBytes = await readFile(bestImage.path)
+        const verification = await verifyImage({
+          baseURL,
+          apiKeys: verifyKeys,
+          visionModel,
+          prompt,
+          imageUrl: bestImage.url,
+          imageBytes: finalBytes,
+          mediaType: OUTPUT_FORMATS[format],
+          signal: exec.signal,
+          timeoutMs: VISION_TIMEOUT_MS,
+        })
+        if (verification !== undefined) bestImage.verification = verification
+      }
+      let accepted = false
+      if (verifyMode === 'flash') {
+        accepted = bestImage.verification?.status === 'pass'
+      } else if (verifyMode === 'decision') {
+        accepted = decisionResult?.overall === 'pass'
+      } else {
+        accepted = decisionResult?.overall === 'pass' && bestImage.verification?.status === 'pass'
+      }
+      return {
+        model: selectedModel,
+        prompt,
+        size: bestSize,
+        verifyMode,
+        accepted,
+        image: bestImage,
+        ...(decisionResult === undefined ? {} : { decision: decisionResult }),
+        rounds: attempts.map(attempt => ({
+          round: attempt.round,
+          image: attempt.image.path,
+          overall: attempt.check.overall,
+          failed: attempt.check.failed,
+          uncertain: attempt.check.uncertain,
+        })),
       }
     },
   }))

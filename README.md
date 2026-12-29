@@ -16,6 +16,7 @@ Models:
 - Download the result and save it in the session working directory; return an absolute path, byte size, temporary URL, and ready-to-use Markdown.
 - Check each image against the prompt with a configured Flash-series model and return `pass` / `warn` / `fail` plus issues; a failed check does not discard the image. If the temporary URL returns HTTP 400, the check retries the same model with a Base64 data URL; an unsupported payload is skipped quietly.
 - Use `sensenova_decision` for structured judgments (intent routing, tool selection, scoring, yes/no checks, object localization) and `sensenova_check_image` for checklist-based image acceptance with pass/warn/fail results and repair instructions.
+- Use `sensenova_generate_checked` for automatic verification/repair with Flash, Decision, or both, with a configurable maximum number of repair rounds.
 - Choose the U-series image model, the Flash-series visual-check model, size/resolution (default `auto`), image count, watermark, prompt polish/expand, text-and-quality enhancement (`self_correction`), visual check, output format, and save directory on **Settings → SenseNova 文生图**, with a note for each option.
 - Explicit tool-call parameters override the saved defaults.
 - Works for the root agent and subagents / agent teams.
@@ -67,12 +68,30 @@ repair instructions. It never edits the image; call `sensenova_edit_image` when 
 are `pass >= 0.85` and `fail <= 0.15`; they are provisional and should be calibrated on real samples. Thresholds can be
 overridden per tool call and in Settings.
 
+`sensenova_generate_checked` generates one image and verifies it according to the selected mode:
+
+- `flash` — run only the Flash-series visual check; no Decision check or repair.
+- `decision` — run the Decision checklist and automatically repair failed checks; no Flash check.
+- `both` — run Decision acceptance/repair and then one final Flash-series visual check.
+
+The default mode comes from **Settings → Default verification mode**; the tool can override it with `verifyMode`.
+For `decision`/`both`, `checks` is required and failed checks are repaired with targeted image edits using the generated
+image as the primary reference, up to `maxRepairRounds` (default from the Settings repair-rounds value, maximum 2).
+`flash` mode does not require checks. `accepted` is `true` only when the selected verification passes (`both` requires
+both Decision and final Flash to pass). Each checklist item may carry an optional `repair` edit instruction; when
+omitted, the check instruction is used as the repair hint.
+
+The existing **Visual check (Flash series)** toggle controls the normal `sensenova_generate_image` / `sensenova_edit_image`
+tools. The default verification-mode setting controls `sensenova_generate_checked`; Decision remains available through
+the explicit `sensenova_decision` and `sensenova_check_image` tools.
+
 ## Agent priority policy
 
 DSH has no global "tool priority" switch; the model chooses from the system prompt and tool descriptions. This plugin registers a global system-prompt section, **Image generation policy**, for every agent in the profile (including subagents and agent teams):
 
 - For an image asset request (illustration, poster, cover, icon, infographic, product shot, photo, avatar, visual asset), call `sensenova_generate_image` first.
 - For reference-image editing or rewriting, call `sensenova_edit_image`.
+- For explicit checklist acceptance call `sensenova_check_image`; for automatic verification/repair call `sensenova_generate_checked` (checks required for decision/both; Flash mode needs no checks).
 - Do not substitute HTML/CSS/SVG/canvas rendering or a web image search for a generation request.
 - For a web page or UI, use the frontend/HTML workflow; for an image asset placed into a page, use this plugin.
 - If no API key is configured or the tool fails, say so instead of silently switching to HTML or search.
@@ -87,14 +106,14 @@ This is a prompt-level default, not a hard tool lock. An explicit user instructi
    `https://xdlg93.github.io/dsh-sensenova-image/index.json`
 
    Mirrors: `https://cdn.jsdelivr.net/gh/xdlg93/dsh-sensenova-image@main/docs/index.json` and `https://raw.githubusercontent.com/xdlg93/dsh-sensenova-image/main/docs/index.json`. The CDN and raw mirrors can lag briefly.
-4. Search for `sensenova` and install version `0.6.0` (or an older version from the Versions list).
+4. Search for `sensenova` and install version `0.6.1` (or an older version from the Versions list).
 
 The API key is read from the `SENSENOVA_API_KEY` credential reference by default. You can also save a custom key on **Settings → SenseNova 文生图**: it is stored in the DSH credential store and takes precedence; clear it to fall back to `SENSENOVA_API_KEY`. The same key is used for the U-series image model and the Flash-series visual check.
 
 ## Install manually from Git
 
 ```sh
-dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.6.0'
+dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.6.1'
 ```
 
 For a monorepo the plugin manager uses the package directory; this repository keeps the package at the root.
@@ -136,21 +155,24 @@ Open **Settings → SenseNova 文生图**:
 | Decision model (Decision) | Text | Model ID; defaults to `sensenova-decision` |
 | Acceptance pass threshold | Number 0–1 | A Decision image check passes at or above this probability; default `0.85`, calibrate on real samples |
 | Acceptance fail threshold | Number 0–1 | A Decision image check fails at or below this probability; default `0.15`, must be lower than the pass threshold |
+| Default verification mode | Flash / Decision / Both | Used by `sensenova_generate_checked`; default `Both` |
+| Default repair rounds | Integer 0–2 | Used by `sensenova_generate_checked` when `maxRepairRounds` is omitted; default `1` |
 | Size / resolution | auto (default), 2048×2048 (1:1, 2K), 2720×1536 (16:9, 2K), 1536×2720 (9:16, 2K), 1664×2496 (2:3, 2K), 2496×1664 (3:2, 2K), 4096×4096 (1:1, 4K), custom | The API has no separate `resolution` parameter; `size` is the output resolution. `auto` follows the main image for edits; width and height must be 512–4096, multiples of 32, at most 3:1 apart |
 | Images per call | 1–4 | More images take longer and consume more quota |
 | Watermark | On / Off | Off produces a clean original during the free public beta |
 | Prompt polish/expand (`prompt_extend`) | On / Off | The provider polishes/expands the prompt and falls back to the original prompt if expansion fails |
 | Text and quality enhancement (`self_correction`) | On / Off | Improves text accuracy and overall image quality |
-| Visual check | On / Off | Checks each image with the configured Flash-series model, retrying with Base64 on a 400; an unsupported payload is skipped quietly |
+| Visual check | On / Off | Controls the Flash-series check for normal generate/edit; for `sensenova_generate_checked`, use the default verification mode |
 | Output format | PNG / JPEG / WebP | PNG is lossless and larger; JPEG/WebP are smaller |
 | Save directory | Text | Relative to the session working directory; defaults to `generated-images` |
 
 Saved values are volatile configuration: they apply to the next tool call without a restart.
 
-Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-flash`; Decision model `sensenova-decision`; Decision pass/fail thresholds `0.85`/`0.15`; `n` stays 1-4 even though the docs currently support only `n=1`; `watermark` defaults to `false`; `response_format` is internal `url` (not exposed in the UI).
+Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-flash`; Decision model `sensenova-decision`; Decision pass/fail thresholds `0.85`/`0.15`; verification mode `both`; repair rounds `1`; `n` stays 1-4 even though the docs currently support only `n=1`; `watermark` defaults to `false`; `response_format` is internal `url` (not exposed in the UI).
 
 ## Versions
 
+- `0.6.1` — add `sensenova_generate_checked` for an automatic generate → Decision check → targeted edit → re-check loop, plus Settings defaults for verification mode (Flash / Decision / Both) and repair rounds.
 - `0.6.0` — add `sensenova_decision` and `sensenova_check_image` tools with Decision key failover, image conversion via optional `sharp`, configurable model/thresholds, and endpoint/limit validation.
 - `0.5.10` — relax `engines.dsh` to include DSH 0.4.x up to `<0.5.0`; semver-verified, no runtime API changes.
 - `0.5.9` — use generic U-series/Flash-series descriptions, add a configurable image model and a single configurable Flash-series visual-check model, and default the checker to `sensenova-6.9-flash`.
@@ -172,7 +194,7 @@ Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-f
 - `0.2.0` — Fast model + settings page.
 - `0.1.0` — initial Lite-only tool.
 
-All twenty are preserved as Git tags (`v0.1.0` … `v0.6.0`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`.
+All twenty-one are preserved as Git tags (`v0.1.0` … `v0.6.1`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`.
 
 ## Local directory (`link:`) installs
 

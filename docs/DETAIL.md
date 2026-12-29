@@ -51,7 +51,30 @@ SenseNova-Danger-Zone-Images: true
 
 Decision 错误体通常是 `{"detail":{"error_type":"...","message":"..."}}` 或 `{"detail":"..."}`；插件解析后显示。Key 的 401/402/403/429 或额度限制复用现有自动切换逻辑；400（例如多图 + `box`）不会切换 Key。API 当前只支持文本和图像，不支持视频输入和视频时序定位。
 
-`sensenova_check_image` 将一个检查清单转成多个 `noul` 问题：返回每项概率、状态、整体状态、失败项和 `repairInstructions`。它**不会自动编辑图片**；需要修复时由 agent 调用 `sensenova_edit_image`。状态规则：`noul >= passThreshold` 为 pass，`<= failThreshold` 为 fail，中间为 warn；关键项 fail 时整体 fail，非关键项 fail 或存在 warn 时整体 warn。默认阈值 `pass=0.85`、`fail=0.15`，可在设置页或工具参数覆盖；这是初始值，必须用真实样本校准。尚未实现自动修复闭环（0.6.x 计划）。
+`sensenova_check_image` 将一个检查清单转成多个 `noul` 问题：返回每项概率、状态、整体状态、失败项和 `repairInstructions`。它**不会自动编辑图片**；需要修复时由 agent 调用 `sensenova_edit_image`。状态规则：`noul >= passThreshold` 为 pass，`<= failThreshold` 为 fail，中间为 warn；关键项 fail 时整体 fail，非关键项 fail 或存在 warn 时整体 warn。默认阈值 `pass=0.85`、`fail=0.15`，可在设置页或工具参数覆盖；这是初始值，必须用真实样本校准。自动修复闭环由 0.6.1 的 `sensenova_generate_checked` 提供。
+
+`sensenova_generate_checked` 按 `verifyMode` 选择核验方式（0.6.1）：
+
+| 模式 | 行为 | 是否要求 checks | accepted 条件 |
+| --- | --- | --- | --- |
+| `flash` | 只做 Flash 视觉核对，不调用 Decision，不自动修复 | 否（忽略 checks） | Flash 核对为 `pass` |
+| `decision` | 做 Decision 清单验收；失败则用当前图作为主参考调用 `/images/edits` 定向修复并复验 | 是 | Decision 最终为 `pass` |
+| `both` | 先做 Decision 验收/修复，再对最终选中图做一次 Flash 校验 | 是 | Decision 与 Flash 均为 `pass` |
+
+默认 `verifyMode` 来自设置页（默认 `both`），可用工具参数 `verifyMode` 覆盖；`maxRepairRounds` 默认来自设置页 `repairRounds`（默认 1，最大 2）。修复循环只针对 fail 项，直到通过、没有 fail 项或达到轮数上限；返回最佳尝试（关键失败数、总失败数、不确定项、概率和综合比较）、`image`、`decision`（decision/both）、`rounds` 和 `accepted`。未通过时返回剩余 `repairInstructions`。
+
+每个检查项可以额外提供可选的 `repair` 字符串，作为该项失败时的定向编辑指令；省略时使用 `instruction` 作为修复提示。`flash` 模式不返回 `decision`，`rounds` 为空数组。
+
+## 三个模型的调用关系
+
+| 角色 | 模型/组件 | 何时调用 | 谁决定 |
+| --- | --- | --- | --- |
+| 会话主模型 | 例如 DeepSeek V4.1 Flash | 理解用户、生成提示词/检查清单、调用工具、解释结果 | DSH 当前会话模型 |
+| 生图/编辑模型 | SenseNova U 系列 | `sensenova_generate_image`、`sensenova_edit_image`、`sensenova_generate_checked` 的生成/修复步骤 | 设置页 `model` / 工具调用 |
+| 视觉核对（Flash 系列） | SenseNova Flash | 普通生图/编辑的 `verify`；`generate_checked` 在 flash/both 模式对最终图核对 | 设置页“视觉核对”开关；`generate_checked` 使用“默认核验方式” |
+| 结构化决策 | SenseNova Decision | `sensenova_decision`、`sensenova_check_image`、`sensenova_generate_checked` 的验收步骤 | 显式工具调用；模型/阈值在设置页配置 |
+
+页面新增 **默认核验方式（Flash / Decision / Both）** 与 **默认修复轮数**，用于 `sensenova_generate_checked`。普通 `sensenova_generate_image` / `sensenova_edit_image` 仍由“视觉核对（Flash 系列）”开关控制；`sensenova_decision` / `sensenova_check_image` 是显式的 Decision 工具。`sensenova_generate_checked` 可组合两者（`both` 模式：Decision 做验收/修复，Flash 做最终复核）；`decision` 模式只用 Decision，`flash` 模式只用 Flash。
 
 ## 提示词规范（sensenova-prompt）
 
@@ -136,12 +159,14 @@ DSH 没有全局“工具优先级”开关，模型是根据系统提示和工�
 | 决策模型（Decision） | 文本 | 模型 ID；默认 `sensenova-decision`。 |
 | 图片验收通过阈值 | 数字 0–1 | Decision `check_image` 概率达到或高于此值视为通过；默认 `0.85`，需校准。 |
 | 图片验收失败阈值 | 数字 0–1 | Decision `check_image` 概率低于或等于此值视为失败；默认 `0.15`，必须小于通过阈值。 |
+| 默认核验方式 | Flash / Decision / Both | `sensenova_generate_checked` 的默认核验方式；默认 `Both`。 |
+| 默认修复轮数 | 整数 0–2 | `sensenova_generate_checked` 未传 `maxRepairRounds` 时的默认值；默认 `1`。 |
 | 尺寸 / 分辨率 | auto（默认）、2048×2048（1:1，2K）、2720×1536（16:9，2K）、1536×2720（9:16，2K）、1664×2496（2:3，2K）、2496×1664（3:2，2K）、4096×4096（1:1，4K）、自定义 | 本接口没有单独的 `resolution` 参数，`size` 就是输出分辨率；`auto` 自动适配（编辑时跟随主图）；宽高需为 512–4096、32 的倍数、比例不超过 3:1。 |
 | 生成张数 | 1–4 | 张数越多，耗时和配额消耗越高。 |
 | 水印 | 开 / 关 | 开启后图片带平台水印；公测期关闭可生成无水印原图。 |
 | 提示词自动润色/扩写（prompt_extend） | 开 / 关 | 服务端自动润色/扩写提示词；扩写失败时自动使用原始 prompt。与原来的“自动扩写”是同一个参数。 |
 | 文字与画质增强（self_correction） | 开 / 关 | 提升图中文字的准确性和整体画质；默认开启。 |
-| 视觉核对 | 开 / 关 | 生成后用配置的 Flash 系列模型检查每张图是否满足提示词；核对失败不会丢弃图片。 |
+| 视觉核对 | 开 / 关 | 控制普通生图/编辑是否用配置的 Flash 系列模型检查；`sensenova_generate_checked` 由“默认核验方式”控制。核对失败不会丢弃图片。 |
 | 输出格式 | PNG / JPEG / WebP | PNG 无损、体积较大；JPEG / WebP 体积更小，适合网页和分享。 |
 | 保存目录 | 文本 | 相对会话工作目录；默认 `generated-images`。 |
 
@@ -206,6 +231,8 @@ DSH 没有全局“工具优先级”开关，模型是根据系统提示和工�
     decisionModel: sensenova-decision
     decisionPassThreshold: 0.85
     decisionFailThreshold: 0.15
+    verifyMode: both
+    repairRounds: 1
     size: auto
     n: 1
     watermark: false

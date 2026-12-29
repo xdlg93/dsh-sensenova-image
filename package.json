@@ -1,6 +1,6 @@
 {
   "name": "dsh-sensenova-image",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": false,
   "description": "SenseNova U-series image generation/editing, Flash-series visual checks, and Decision multimodal decision tools for DeepSeek Harness",
   "license": "MIT",

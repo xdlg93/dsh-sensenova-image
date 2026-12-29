@@ -84,12 +84,20 @@ window.__ModuleLoader__.load({
       decisionPassThresholdHint: '概率达到或高于此值视为通过（0–1）；默认 0.85，需结合真实样本校准。',
       decisionFailThreshold: '图片验收失败阈值',
       decisionFailThresholdHint: '概率低于或等于此值视为失败（0–1）；默认 0.15，需结合真实样本校准。',
+      verifyMode: '默认核验方式（Flash / Decision / Both）',
+      verifyModeHint: '用于 sensenova_generate_checked：Flash 仅做 Flash 视觉核对；Decision 用 Decision 清单验收并自动修复；Both 先 Decision 验收/修复，再对最终图做 Flash 核对。',
+      verifyModeFlash: 'Flash',
+      verifyModeDecision: 'Decision',
+      verifyModeBoth: 'Both',
+      repairRounds: '默认修复轮数',
+      repairRoundsHint: '用于 sensenova_generate_checked：0–2 轮，默认 1；每轮会增加一次图片编辑和一次 Decision 验收。',
       modelInvalid: '图片模型不能为空。',
       visionInvalid: '视觉核对模型不能为空。',
       decisionModelInvalid: '决策模型不能为空。',
       thresholdInvalid: '验收阈值必须是 0 到 1 之间的数字，且通过阈值必须大于失败阈值。',
+      repairRoundsInvalid: '修复轮数需为 0–2 的整数。',
       verification: '视觉核对（Flash 系列）',
-      verificationHint: '默认开启。每张生成图都会调用 SenseNova Flash 系列模型检查是否满足提示词；核对失败不影响图片保存。',
+      verificationHint: '普通生图/编辑是否自动调用 SenseNova Flash 系列模型检查；核对失败不影响图片保存。sensenova_generate_checked 的核验方式由设置页的“默认核验方式”控制。',
       format: '输出格式',
       formatHint: 'PNG 无损、体积较大；JPEG / WebP 体积更小，适合网页和分享。',
       outputDir: '保存目录',
@@ -185,12 +193,20 @@ window.__ModuleLoader__.load({
       decisionPassThresholdHint: 'Probability at or above which a Decision image check passes (0-1); default 0.85. Calibrate on real samples.',
       decisionFailThreshold: 'Acceptance fail threshold',
       decisionFailThresholdHint: 'Probability at or below which a Decision image check fails (0-1); default 0.15. Calibrate on real samples.',
+      verifyMode: 'Default verification mode (Flash / Decision / Both)',
+      verifyModeHint: 'Used by sensenova_generate_checked: Flash runs only the Flash-series visual check; Decision runs the Decision checklist plus automatic repair; Both runs Decision check/repair and then a final Flash check.',
+      verifyModeFlash: 'Flash',
+      verifyModeDecision: 'Decision',
+      verifyModeBoth: 'Both',
+      repairRounds: 'Default repair rounds',
+      repairRoundsHint: 'Used by sensenova_generate_checked: 0-2 rounds, default 1; each round adds one image edit and one Decision check.',
       modelInvalid: 'The image model must not be blank.',
       visionInvalid: 'The visual-check model must not be blank.',
       decisionModelInvalid: 'The Decision model must not be blank.',
       thresholdInvalid: 'Thresholds must be numbers between 0 and 1, and the pass threshold must be greater than the fail threshold.',
+      repairRoundsInvalid: 'Repair rounds must be an integer from 0 to 2.',
       verification: 'Visual check (Flash series)',
-      verificationHint: 'On by default. Each generated image is checked against the prompt with a SenseNova Flash-series model; a failed check does not discard the image.',
+      verificationHint: 'Controls the automatic Flash-series visual check for normal generation/editing; a failed check does not discard the image. The sensenova_generate_checked verification mode is controlled by the default verification mode setting.',
       format: 'Output format',
       formatHint: 'PNG is lossless and larger; JPEG and WebP are smaller for the web and sharing.',
       outputDir: 'Save directory',
@@ -600,6 +616,14 @@ window.__ModuleLoader__.load({
         }
         next.decisionPassThreshold = decisionPass
         next.decisionFailThreshold = decisionFail
+        next.verifyMode = ['flash', 'decision', 'both'].includes(next.verifyMode) ? next.verifyMode : 'both'
+        const repairRounds = Number(next.repairRounds)
+        if (!Number.isInteger(repairRounds) || repairRounds < 0 || repairRounds > 2) {
+          setStatus('error')
+          setError(t('invalid') + t('repairRoundsInvalid'))
+          return
+        }
+        next.repairRounds = repairRounds
         const size = validateSize(next.size)
         if (size === null) {
           setStatus('error')
@@ -621,7 +645,7 @@ window.__ModuleLoader__.load({
         }
         next.outputDir = String(next.outputDir ?? '').trim() || 'generated-images'
         const ops = []
-        for (const key of ['model', 'visionModel', 'decisionModel', 'decisionPassThreshold', 'decisionFailThreshold', 'size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
+        for (const key of ['model', 'visionModel', 'decisionModel', 'decisionPassThreshold', 'decisionFailThreshold', 'verifyMode', 'repairRounds', 'size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
           if (next[key] !== value[key]) ops.push({ op: 'set', path: [key], value: next[key] })
         }
         if (ops.length === 0) {
@@ -703,6 +727,7 @@ window.__ModuleLoader__.load({
       const sizeSelectValue = showCustom ? 'custom' : size
       const keyConfigured = keyInfo.configured === true
       const keyPreference = current.keyPreference === 'default' ? 'default' : 'custom'
+      const verifyMode = ['flash', 'decision', 'both'].includes(current.verifyMode) ? current.verifyMode : 'both'
       const keyWritable = keyInfo.writable !== false
       const keyBusy = keyStatus === 'saving'
 
@@ -840,6 +865,26 @@ window.__ModuleLoader__.load({
             value: current.decisionFailThreshold ?? 0.15,
             disabled: !writable || busy,
             onChange: event => set('decisionFailThreshold', event.target.value),
+          })),
+          row(t('verifyMode'), t('verifyModeHint'), h('select', {
+            className: 'sn-select',
+            value: verifyMode,
+            disabled: !writable || busy,
+            onChange: event => set('verifyMode', event.target.value),
+          }, [
+            h('option', { key: 'flash', value: 'flash' }, t('verifyModeFlash')),
+            h('option', { key: 'decision', value: 'decision' }, t('verifyModeDecision')),
+            h('option', { key: 'both', value: 'both' }, t('verifyModeBoth')),
+          ])),
+          row(t('repairRounds'), t('repairRoundsHint'), h('input', {
+            className: 'sn-input',
+            type: 'number',
+            min: 0,
+            max: 2,
+            step: 1,
+            value: current.repairRounds ?? 1,
+            disabled: !writable || busy,
+            onChange: event => set('repairRounds', event.target.value),
           })),
           row(t('verification'), t('verificationHint'), h(Toggle, {
             checked: verify,

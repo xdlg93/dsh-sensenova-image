@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1
+
+- Add `sensenova_generate_checked` with Flash / Decision / Both verification modes, a generate → Decision checklist → targeted image edit → re-check loop, `maxRepairRounds` (default 1, max 2), best-attempt selection, and per-round summaries.
+- Allow each checklist item to carry an optional `repair` edit instruction used when that check fails.
+- Reuse the Decision acceptance and key-failover logic between `sensenova_check_image` and `sensenova_generate_checked`; validation happens before generation.
+- Document the three-model call flow and the relationship between the Flash visual-check toggle, the default verification mode, and explicit Decision tools.
+- Add Settings rows for the default verification mode (`Flash` / `Decision` / `Both`, default `Both`) and default repair rounds (`0-2`, default `1`) used by `sensenova_generate_checked`.
+
 ## 0.6.0
 
 - Add `sensenova_decision` for SenseNova Decision structured multimodal decisions: `choice`, `score`, `noul`, and `box`; reuse the existing API keys, preference toggle, and quota failover.
