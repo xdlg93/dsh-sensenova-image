@@ -78,8 +78,16 @@ window.__ModuleLoader__.load({
       modelHint: '填写模型 ID；默认 U 系列当前版本。',
       visionModel: '视觉核对模型（Flash 系列）',
       visionModelHint: '填写模型 ID；默认 Flash 系列当前版本。',
+      decisionModel: '决策模型（Decision）',
+      decisionModelHint: '填写模型 ID；默认 Decision 当前版本。',
+      decisionPassThreshold: '图片验收通过阈值',
+      decisionPassThresholdHint: '概率达到或高于此值视为通过（0–1）；默认 0.85，需结合真实样本校准。',
+      decisionFailThreshold: '图片验收失败阈值',
+      decisionFailThresholdHint: '概率低于或等于此值视为失败（0–1）；默认 0.15，需结合真实样本校准。',
       modelInvalid: '图片模型不能为空。',
       visionInvalid: '视觉核对模型不能为空。',
+      decisionModelInvalid: '决策模型不能为空。',
+      thresholdInvalid: '验收阈值必须是 0 到 1 之间的数字，且通过阈值必须大于失败阈值。',
       verification: '视觉核对（Flash 系列）',
       verificationHint: '默认开启。每张生成图都会调用 SenseNova Flash 系列模型检查是否满足提示词；核对失败不影响图片保存。',
       format: '输出格式',
@@ -171,8 +179,16 @@ window.__ModuleLoader__.load({
       modelHint: 'Model ID; defaults to the current U-series model.',
       visionModel: 'Visual-check model (Flash series)',
       visionModelHint: 'Model ID; defaults to the current Flash-series model.',
+      decisionModel: 'Decision model (Decision)',
+      decisionModelHint: 'Model ID; defaults to the current Decision model.',
+      decisionPassThreshold: 'Acceptance pass threshold',
+      decisionPassThresholdHint: 'Probability at or above which a Decision image check passes (0-1); default 0.85. Calibrate on real samples.',
+      decisionFailThreshold: 'Acceptance fail threshold',
+      decisionFailThresholdHint: 'Probability at or below which a Decision image check fails (0-1); default 0.15. Calibrate on real samples.',
       modelInvalid: 'The image model must not be blank.',
       visionInvalid: 'The visual-check model must not be blank.',
+      decisionModelInvalid: 'The Decision model must not be blank.',
+      thresholdInvalid: 'Thresholds must be numbers between 0 and 1, and the pass threshold must be greater than the fail threshold.',
       verification: 'Visual check (Flash series)',
       verificationHint: 'On by default. Each generated image is checked against the prompt with a SenseNova Flash-series model; a failed check does not discard the image.',
       format: 'Output format',
@@ -567,6 +583,23 @@ window.__ModuleLoader__.load({
           setError(t('invalid') + t('visionInvalid'))
           return
         }
+        next.decisionModel = String(next.decisionModel ?? '').trim()
+        if (next.decisionModel === '') {
+          setStatus('error')
+          setError(t('invalid') + t('decisionModelInvalid'))
+          return
+        }
+        const decisionPass = Number(next.decisionPassThreshold)
+        const decisionFail = Number(next.decisionFailThreshold)
+        if (!Number.isFinite(decisionPass) || !Number.isFinite(decisionFail)
+          || decisionPass < 0 || decisionPass > 1 || decisionFail < 0 || decisionFail > 1
+          || decisionPass <= decisionFail) {
+          setStatus('error')
+          setError(t('invalid') + t('thresholdInvalid'))
+          return
+        }
+        next.decisionPassThreshold = decisionPass
+        next.decisionFailThreshold = decisionFail
         const size = validateSize(next.size)
         if (size === null) {
           setStatus('error')
@@ -588,7 +621,7 @@ window.__ModuleLoader__.load({
         }
         next.outputDir = String(next.outputDir ?? '').trim() || 'generated-images'
         const ops = []
-        for (const key of ['model', 'visionModel', 'size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
+        for (const key of ['model', 'visionModel', 'decisionModel', 'decisionPassThreshold', 'decisionFailThreshold', 'size', 'n', 'watermark', 'prompt_extend', 'self_correction', 'verify', 'output_format', 'outputDir']) {
           if (next[key] !== value[key]) ops.push({ op: 'set', path: [key], value: next[key] })
         }
         if (ops.length === 0) {
@@ -780,6 +813,33 @@ window.__ModuleLoader__.load({
             disabled: !writable || busy,
             placeholder: 'sensenova-6.9-flash',
             onChange: event => set('visionModel', event.target.value),
+          })),
+          row(t('decisionModel'), t('decisionModelHint'), h('input', {
+            className: 'sn-input',
+            value: current.decisionModel ?? '',
+            disabled: !writable || busy,
+            placeholder: 'sensenova-decision',
+            onChange: event => set('decisionModel', event.target.value),
+          })),
+          row(t('decisionPassThreshold'), t('decisionPassThresholdHint'), h('input', {
+            className: 'sn-input',
+            type: 'number',
+            min: 0,
+            max: 1,
+            step: 0.01,
+            value: current.decisionPassThreshold ?? 0.85,
+            disabled: !writable || busy,
+            onChange: event => set('decisionPassThreshold', event.target.value),
+          })),
+          row(t('decisionFailThreshold'), t('decisionFailThresholdHint'), h('input', {
+            className: 'sn-input',
+            type: 'number',
+            min: 0,
+            max: 1,
+            step: 0.01,
+            value: current.decisionFailThreshold ?? 0.15,
+            disabled: !writable || busy,
+            onChange: event => set('decisionFailThreshold', event.target.value),
           })),
           row(t('verification'), t('verificationHint'), h(Toggle, {
             checked: verify,

@@ -1,11 +1,12 @@
 # dsh-sensenova-image
 
-A DeepSeek Harness plugin that exposes a **SenseNova U-series** image model as generation and editing tools, with a settings page for the default request parameters and a **SenseNova Flash-series** visual check after generation.
+A DeepSeek Harness plugin that exposes a **SenseNova U-series** image model as generation and editing tools, a **SenseNova Flash-series** visual check after generation, and **SenseNova Decision** structured decision tools, with a settings page for the default request parameters.
 
 Models:
 
 - **SenseNova U series** — image generation and editing; default model ID `sensenova-u1.6-lite`
 - **SenseNova Flash series** — visual check of each generated image (same API key); default `sensenova-6.9-flash`
+- **SenseNova Decision** — structured multimodal decisions (choice / score / noul / box); default `sensenova-decision`
 
 ## Features
 
@@ -14,6 +15,7 @@ Models:
 - An embedded **sensenova-prompt** skill checks the request against a nine-dimension prompt checklist, expands missing details, and asks you to confirm or edit the prompt before generating.
 - Download the result and save it in the session working directory; return an absolute path, byte size, temporary URL, and ready-to-use Markdown.
 - Check each image against the prompt with a configured Flash-series model and return `pass` / `warn` / `fail` plus issues; a failed check does not discard the image. If the temporary URL returns HTTP 400, the check retries the same model with a Base64 data URL; an unsupported payload is skipped quietly.
+- Use `sensenova_decision` for structured judgments (intent routing, tool selection, scoring, yes/no checks, object localization) and `sensenova_check_image` for checklist-based image acceptance with pass/warn/fail results and repair instructions.
 - Choose the U-series image model, the Flash-series visual-check model, size/resolution (default `auto`), image count, watermark, prompt polish/expand, text-and-quality enhancement (`self_correction`), visual check, output format, and save directory on **Settings → SenseNova 文生图**, with a note for each option.
 - Explicit tool-call parameters override the saved defaults.
 - Works for the root agent and subagents / agent teams.
@@ -41,6 +43,30 @@ The plugin registers the model-facing skill **sensenova-prompt**. Before an imag
 
 The skill includes templates for posters, infographics, illustration/photo, portrait, and editing, plus patterns from the U-series galleries (153 examples).
 
+## Decision tools
+
+`sensenova_decision` calls the dedicated endpoint
+`POST https://token.sensenova.cn/sensenova-decision/v1/systemone` with model `sensenova-decision`. It is not a chat
+model and is not part of the Chat Completions model list. It returns probabilities, scores, or normalized boxes:
+
+| Question type | Use | Result |
+| --- | --- | --- |
+| `choice` | Intent / tool / category selection; 2–255 options | `choice`, `probabilities`, `confidence` |
+| `score` | Ordinal quality assessment; 2–10 levels | `score`, `probabilities`, `legend`, `confidence` |
+| `noul` | True/false probability for a statement | `noul` (0–1) |
+| `box` | Object localization in one image | normalized `box` and `confidence` |
+
+Image inputs are experimental on the API. The plugin sends the required
+`SenseNova-Danger-Zone-Images: true` header for image requests and supports PNG/JPEG directly; with the optional
+`sharp` dependency it also converts WebP/BMP/GIF and downscales images to the API limits. Images can be local paths,
+base64 data URLs, or public https URLs. Each request accepts 1–4 images; `box` questions require exactly one image.
+
+`sensenova_check_image` turns a checklist into `noul` questions, checks one image with up to three reference images,
+and returns per-check probability and `pass`/`warn`/`fail` status, an overall status, failed/uncertain names, and
+repair instructions. It never edits the image; call `sensenova_edit_image` when a repair is needed. Default thresholds
+are `pass >= 0.85` and `fail <= 0.15`; they are provisional and should be calibrated on real samples. Thresholds can be
+overridden per tool call and in Settings.
+
 ## Agent priority policy
 
 DSH has no global "tool priority" switch; the model chooses from the system prompt and tool descriptions. This plugin registers a global system-prompt section, **Image generation policy**, for every agent in the profile (including subagents and agent teams):
@@ -61,14 +87,14 @@ This is a prompt-level default, not a hard tool lock. An explicit user instructi
    `https://xdlg93.github.io/dsh-sensenova-image/index.json`
 
    Mirrors: `https://cdn.jsdelivr.net/gh/xdlg93/dsh-sensenova-image@main/docs/index.json` and `https://raw.githubusercontent.com/xdlg93/dsh-sensenova-image/main/docs/index.json`. The CDN and raw mirrors can lag briefly.
-4. Search for `sensenova` and install version `0.5.10` (or an older version from the Versions list).
+4. Search for `sensenova` and install version `0.6.0` (or an older version from the Versions list).
 
 The API key is read from the `SENSENOVA_API_KEY` credential reference by default. You can also save a custom key on **Settings → SenseNova 文生图**: it is stored in the DSH credential store and takes precedence; clear it to fall back to `SENSENOVA_API_KEY`. The same key is used for the U-series image model and the Flash-series visual check.
 
 ## Install manually from Git
 
 ```sh
-dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.5.10'
+dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.6.0'
 ```
 
 For a monorepo the plugin manager uses the package directory; this repository keeps the package at the root.
@@ -107,6 +133,9 @@ Open **Settings → SenseNova 文生图**:
 | API key | Text (password input) | Uses `SENSENOVA_API_KEY` by default; a saved custom key takes precedence and is stored in the DSH credential store, not in the plugin configuration |
 | Image model (U series) | Text | Model ID; defaults to `sensenova-u1.6-lite` |
 | Visual-check model (Flash series) | Text | Model ID; defaults to `sensenova-6.9-flash` |
+| Decision model (Decision) | Text | Model ID; defaults to `sensenova-decision` |
+| Acceptance pass threshold | Number 0–1 | A Decision image check passes at or above this probability; default `0.85`, calibrate on real samples |
+| Acceptance fail threshold | Number 0–1 | A Decision image check fails at or below this probability; default `0.15`, must be lower than the pass threshold |
 | Size / resolution | auto (default), 2048×2048 (1:1, 2K), 2720×1536 (16:9, 2K), 1536×2720 (9:16, 2K), 1664×2496 (2:3, 2K), 2496×1664 (3:2, 2K), 4096×4096 (1:1, 4K), custom | The API has no separate `resolution` parameter; `size` is the output resolution. `auto` follows the main image for edits; width and height must be 512–4096, multiples of 32, at most 3:1 apart |
 | Images per call | 1–4 | More images take longer and consume more quota |
 | Watermark | On / Off | Off produces a clean original during the free public beta |
@@ -118,10 +147,11 @@ Open **Settings → SenseNova 文生图**:
 
 Saved values are volatile configuration: they apply to the next tool call without a restart.
 
-Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-flash`; `n` stays 1-4 even though the docs currently support only `n=1`; `watermark` defaults to `false`; `response_format` is internal `url` (not exposed in the UI).
+Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-flash`; Decision model `sensenova-decision`; Decision pass/fail thresholds `0.85`/`0.15`; `n` stays 1-4 even though the docs currently support only `n=1`; `watermark` defaults to `false`; `response_format` is internal `url` (not exposed in the UI).
 
 ## Versions
 
+- `0.6.0` — add `sensenova_decision` and `sensenova_check_image` tools with Decision key failover, image conversion via optional `sharp`, configurable model/thresholds, and endpoint/limit validation.
 - `0.5.10` — relax `engines.dsh` to include DSH 0.4.x up to `<0.5.0`; semver-verified, no runtime API changes.
 - `0.5.9` — use generic U-series/Flash-series descriptions, add a configurable image model and a single configurable Flash-series visual-check model, and default the checker to `sensenova-6.9-flash`.
 - `0.5.8` — support DSH `0.3.0-rc.2`/0.3.x while keeping 0.2.x with a `listBundles` compatibility fallback; rename the settings page to SenseNova 文生图.
@@ -142,7 +172,7 @@ Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-f
 - `0.2.0` — Fast model + settings page.
 - `0.1.0` — initial Lite-only tool.
 
-All nineteen are preserved as Git tags (`v0.1.0` … `v0.5.10`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`.
+All twenty are preserved as Git tags (`v0.1.0` … `v0.6.0`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`.
 
 ## Local directory (`link:`) installs
 

@@ -1,6 +1,6 @@
-# SenseNova U-series image generation/editing + settings page, with Flash-series visual checks.
-# The models are image-generation models, not chat models: they are exposed to
-# every agent (including subagents) through the sensenova_generate_image tool.
+# SenseNova U-series image generation/editing, Flash-series visual checks, and
+# Decision multimodal decision tools. The models use dedicated endpoints, not
+# the chat-completions model list; they are exposed to every agent through tools.
 # The settings page writes the volatile fields below; tool calls may override
 # them explicitly.
 - insert:
@@ -11,6 +11,9 @@
         baseURL: https://token.sensenova.cn/v1
         model: sensenova-u1.6-lite
         visionModel: sensenova-6.9-flash
+        decisionModel: sensenova-decision
+        decisionPassThreshold: 0.85
+        decisionFailThreshold: 0.15
         size: auto
         n: 1
         watermark: false
@@ -20,3 +23,4 @@
         output_format: png
         outputDir: generated-images
         requestTimeoutMs: 300000
+        decisionTimeoutMs: 120000

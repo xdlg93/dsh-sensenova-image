@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "SenseNova 文生图",
-    "description": "使用 SenseNova U 系列模型生成图片，并用 SenseNova Flash 系列模型做视觉核对；设置页可选择模型、尺寸、水印等默认参数。",
+    "description": "使用 SenseNova U 系列模型生成图片，用 SenseNova Flash 系列模型做视觉核对，并用 Decision 做结构化多模态判断；设置页可选择模型、阈值、尺寸等默认参数。",
     "detail": "docs/DETAIL.md"
   }
 }

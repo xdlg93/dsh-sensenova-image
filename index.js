@@ -9,7 +9,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import { extname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
@@ -21,15 +23,27 @@ export const inject = ['tools', 'workingDirectory']
 const DEFAULT_BASE_URL = 'https://token.sensenova.cn/v1'
 const DEFAULT_MODEL = 'sensenova-u1.6-lite'
 const DEFAULT_VISION_MODEL = 'sensenova-6.9-flash'
+const DEFAULT_DECISION_MODEL = 'sensenova-decision'
 const DEFAULT_API_KEY_ENV = 'SENSENOVA_API_KEY'
 /** Optional user-supplied key; when configured it outranks `apiKeyEnv`. */
 const USER_API_KEY_ENV = 'SENSENOVA_IMAGE_API_KEY'
 const DEFAULT_OUTPUT_DIR = 'generated-images'
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000
+const DEFAULT_DECISION_TIMEOUT_MS = 120_000
 const TOOL_TIMEOUT_MS = 480_000
+const DECISION_TOOL_TIMEOUT_MS = 180_000
 const VISION_TIMEOUT_MS = 60_000
+const DEFAULT_DECISION_PASS_THRESHOLD = 0.85
+const DEFAULT_DECISION_FAIL_THRESHOLD = 0.15
 const MAX_IMAGES = 4
 const MAX_REFERENCE_IMAGES = 5
+const MAX_DECISION_IMAGES = 4
+const MAX_DECISION_IMAGE_BYTES = 16 * 1024 * 1024
+const MAX_DECISION_SOURCE_BYTES = 64 * 1024 * 1024
+const MAX_DECISION_REQUEST_BYTES = 32 * 1024 * 1024
+const DECISION_DOWNSCALE_PIXELS = 1_638_400
+const DECISION_MAX_DIMENSION = 8192
+const DECISION_MAX_TOTAL_PIXELS = 33_554_432
 
 const OUTPUT_FORMATS = {
   png: 'image/png',
@@ -50,7 +64,10 @@ export const Config = z.object({
   baseURL: z.string().default(DEFAULT_BASE_URL),
   model: z.string().default(DEFAULT_MODEL).volatile(),
   visionModel: z.string().default(DEFAULT_VISION_MODEL).volatile(),
+  decisionModel: z.string().default(DEFAULT_DECISION_MODEL).volatile(),
   keyPreference: z.string().default('default').volatile(),
+  decisionPassThreshold: z.number().min(0).max(1).default(DEFAULT_DECISION_PASS_THRESHOLD).volatile(),
+  decisionFailThreshold: z.number().min(0).max(1).default(DEFAULT_DECISION_FAIL_THRESHOLD).volatile(),
   size: z.string().default('auto').volatile(),
   n: z.number().step(1).min(1).max(MAX_IMAGES).default(1).volatile(),
   watermark: z.boolean().default(false).volatile(),
@@ -60,6 +77,8 @@ export const Config = z.object({
   output_format: z.string().default('png').volatile(),
   outputDir: z.string().default(DEFAULT_OUTPUT_DIR).volatile(),
   requestTimeoutMs: z.number().default(DEFAULT_REQUEST_TIMEOUT_MS),
+  decisionBaseURL: z.string().default(''),
+  decisionTimeoutMs: z.number().default(DEFAULT_DECISION_TIMEOUT_MS),
 })
 
 function textConfig(config, key, fallback) {
@@ -137,7 +156,7 @@ function isKeyFailoverError(status, payload, raw) {
  * values collapse to one entry; the caller may use the second entry when the
  * first is rate-limited or out of quota.
  */
-async function resolveApiKeys(ctx, ref, preference = 'custom') {
+async function resolveApiKeys(ctx, ref, preference = 'custom', toolName = 'sensenova_generate_image') {
   const custom = await resolveKeyRef(ctx, USER_API_KEY_ENV)
   const fallback = await resolveKeyRef(ctx, ref)
   const ordered = preference === 'default' ? [fallback, custom] : [custom, fallback]
@@ -154,7 +173,7 @@ async function resolveApiKeys(ctx, ref, preference = 'custom') {
   }
   if (keys.length === 0) {
     throw new Error(
-      `sensenova_generate_image: no API key; set ${USER_API_KEY_ENV} in Settings, `
+      `${toolName}: no API key; set ${USER_API_KEY_ENV} in Settings, `
       + `or configure ${ref} in the DSH credential store / environment`,
     )
   }
@@ -312,6 +331,448 @@ async function resolveReferenceImage(value, ctx, session) {
     throw new ToolArgsError([`unsupported reference image type (use png, jpeg, or webp): ${absolute}`])
   }
   return `data:${mime};base64,${bytes.toString('base64')}`
+}
+
+/** Resolve the dedicated Decision endpoint from the image base URL or an explicit override. */
+function decisionEndpoint(config, baseURL) {
+  const explicit = textConfig(config, 'decisionBaseURL', '')
+  if (explicit !== '') {
+    const trimmed = explicit.replace(/\/+$/u, '')
+    return trimmed.endsWith('/systemone') ? trimmed : `${trimmed}/systemone`
+  }
+  try {
+    const url = new URL(baseURL)
+    const path = url.pathname.replace(/\/+$/u, '')
+    const prefix = path.endsWith('/v1') ? path.slice(0, -3) : ''
+    return `${url.origin}${prefix}/sensenova-decision/v1/systemone`
+  } catch (_failure) {
+    return 'https://token.sensenova.cn/sensenova-decision/v1/systemone'
+  }
+}
+
+let sharpPromise
+
+/** Load the optional sharp dependency once; without it PNG/JPEG still works. */
+async function getSharp() {
+  if (sharpPromise === undefined) {
+    sharpPromise = import('sharp')
+      .then(module => module.default ?? module)
+      .catch(() => null)
+  }
+  return sharpPromise
+}
+
+/** Detect an image format from magic bytes rather than a filename extension. */
+function detectImageFormat(bytes) {
+  if (bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpg'
+  if (bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp'
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return 'bmp'
+  const gif = bytes.subarray(0, 6).toString('ascii')
+  if (gif === 'GIF87a' || gif === 'GIF89a') return 'gif'
+  return undefined
+}
+
+function privateIPv4(address) {
+  const parts = address.split('.').map(Number)
+  if (parts.length !== 4 || parts.some(value => !Number.isInteger(value))) return true
+  const [a, b] = parts
+  return a === 0 || a === 10 || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || a >= 224
+}
+
+function privateAddress(address) {
+  const family = isIP(address)
+  if (family === 4) return privateIPv4(address)
+  if (family === 6) {
+    const lower = address.toLowerCase()
+    if (lower.startsWith('::ffff:')) return privateIPv4(lower.slice(7))
+    if (lower === '::' || lower === '::1' || lower.startsWith('2001:db8:')) return true
+    const first = Number.parseInt(lower.split(':')[0], 16)
+    return !Number.isFinite(first) || first < 0x2000 || first > 0x3fff
+  }
+  return true
+}
+
+/** Reject non-public image downloads so a tool call cannot probe local services. */
+async function fetchDecisionImageBytes(value, signal) {
+  let current = value
+  for (let redirect = 0; redirect <= 3; redirect += 1) {
+    let url
+    try {
+      url = new URL(current)
+    } catch (_failure) {
+      throw new ToolArgsError([`invalid image URL: ${current}`])
+    }
+    if (url.protocol !== 'https:') throw new ToolArgsError(['Decision image URLs must use https://'])
+    if (url.hostname === 'localhost' || url.hostname.endsWith('.localhost')) {
+      throw new ToolArgsError(['Decision image URLs cannot point to localhost'])
+    }
+    const literal = isIP(url.hostname)
+    if (literal !== 0) {
+      if (privateAddress(url.hostname)) throw new ToolArgsError(['Decision image URLs cannot point to a private address'])
+    } else {
+      let addresses
+      try {
+        addresses = await lookup(url.hostname, { all: true, verbatim: true })
+      } catch (error) {
+        throw new ToolArgsError([`cannot resolve image host ${url.hostname}: ${error instanceof Error ? error.message : String(error)}`])
+      }
+      if (addresses.length === 0 || addresses.some(item => privateAddress(item.address))) {
+        throw new ToolArgsError(['Decision image URLs cannot point to a private address'])
+      }
+    }
+    const timeout = AbortSignal.timeout(30_000)
+    const requestSignal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([signal, timeout])
+      : timeout
+    let response
+    try {
+      response = await fetch(url, { redirect: 'manual', signal: requestSignal })
+    } catch (error) {
+      throw new Error(`could not download Decision image ${url.href}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (location === null || redirect === 3) throw new Error('too many redirects while downloading a Decision image')
+      current = new URL(location, url).href
+      continue
+    }
+    if (!response.ok) throw new Error(`could not download Decision image ${url.href}: HTTP ${response.status}`)
+    const length = Number(response.headers.get('content-length') ?? '')
+    if (Number.isFinite(length) && length > MAX_DECISION_SOURCE_BYTES) {
+      throw new ToolArgsError(['Decision image source is larger than 64 MB'])
+    }
+    const bytes = Buffer.from(await response.arrayBuffer())
+    if (bytes.byteLength > MAX_DECISION_SOURCE_BYTES) {
+      throw new ToolArgsError(['Decision image source is larger than 64 MB'])
+    }
+    return bytes
+  }
+  throw new Error('too many redirects while downloading a Decision image')
+}
+
+/** Read one Decision image from a local path, data URL, or public https URL. */
+async function loadDecisionImageBytes(value, ctx, session, signal) {
+  const input = String(value ?? '').trim()
+  if (input === '') throw new ToolArgsError(['image input must not be blank'])
+  if (/^data:image\//iu.test(input)) {
+    const match = /^data:image\/[a-zA-Z0-9.+-]+;base64,(.*)$/isu.exec(input)
+    if (match === null) throw new ToolArgsError(['image data URLs must use base64 encoding'])
+    const bytes = Buffer.from(match[1].replace(/\s+/gu, ''), 'base64')
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_DECISION_SOURCE_BYTES) {
+      throw new ToolArgsError(['image data URL is empty or larger than 64 MB'])
+    }
+    return bytes
+  }
+  if (/^https?:\/\//iu.test(input)) {
+    if (/^http:\/\//iu.test(input)) throw new ToolArgsError(['Decision image URLs must use https://'])
+    return await fetchDecisionImageBytes(input, signal)
+  }
+  let path = input
+  if (/^file:\/\//iu.test(input)) {
+    try {
+      path = fileURLToPath(input)
+    } catch (_failure) {
+      throw new ToolArgsError([`invalid file URL: ${input}`])
+    }
+  }
+  const cwd = session === undefined
+    ? ctx.workingDirectory.defaultDirectory
+    : ctx.workingDirectory.get(session)
+  const absolute = isAbsolute(path) ? path : resolve(cwd, path)
+  let bytes
+  try {
+    bytes = await readFile(absolute)
+  } catch (error) {
+    throw new ToolArgsError([`cannot read Decision image ${absolute}: ${error instanceof Error ? error.message : String(error)}`])
+  }
+  if (bytes.byteLength > MAX_DECISION_SOURCE_BYTES) {
+    throw new ToolArgsError([`Decision image is larger than 64 MB: ${absolute}`])
+  }
+  return bytes
+}
+
+/**
+ * Convert/resize an image to the Decision API's PNG/JPEG upload limits.
+ * The original file on disk is never modified.
+ */
+async function prepareDecisionImage(bytes, label) {
+  const sourceFormat = detectImageFormat(bytes)
+  if (sourceFormat === undefined) {
+    throw new ToolArgsError([`${label}: unsupported image format; use PNG, JPEG, WebP, BMP, or GIF`])
+  }
+  const sharp = await getSharp()
+  if (sharp === null) {
+    if (sourceFormat !== 'png' && sourceFormat !== 'jpg') {
+      throw new ToolArgsError([`${label}: ${sourceFormat} requires the optional sharp dependency; convert it to PNG/JPEG or install sharp`])
+    }
+    if (bytes.byteLength > MAX_DECISION_IMAGE_BYTES) {
+      throw new ToolArgsError([`${label}: image is larger than 16 MB; convert/resize it or install sharp`])
+    }
+    return { bytes, format: sourceFormat, mime: sourceFormat === 'png' ? 'image/png' : 'image/jpeg' }
+  }
+  let metadata
+  try {
+    metadata = await sharp(bytes, { failOn: 'none' }).metadata()
+  } catch (error) {
+    throw new ToolArgsError([`${label}: cannot decode image: ${error instanceof Error ? error.message : String(error)}`])
+  }
+  const width = metadata.width ?? 0
+  const height = metadata.height ?? 0
+  if (width < 1 || height < 1) throw new ToolArgsError([`${label}: image has no readable dimensions`])
+  if (Math.max(width, height) / Math.min(width, height) > 200) {
+    throw new ToolArgsError([`${label}: image aspect ratio exceeds 200:1`])
+  }
+  const pixels = width * height
+  const needsConversion = sourceFormat !== 'png' && sourceFormat !== 'jpg'
+  const needsResize = pixels > DECISION_DOWNSCALE_PIXELS || width > DECISION_MAX_DIMENSION || height > DECISION_MAX_DIMENSION
+  if (!needsConversion && !needsResize && bytes.byteLength <= MAX_DECISION_IMAGE_BYTES) {
+    return { bytes, format: sourceFormat, mime: sourceFormat === 'png' ? 'image/png' : 'image/jpeg', width, height }
+  }
+  let scale = Math.min(
+    1,
+    Math.sqrt(DECISION_DOWNSCALE_PIXELS / pixels),
+    DECISION_MAX_DIMENSION / Math.max(width, height),
+  )
+  // A tiny mathematical guard keeps extreme aspect ratios inside the upload limits.
+  if (scale >= 1) scale = 1
+  let pipeline = sharp(bytes, { failOn: 'none' })
+  if (scale < 1) {
+    pipeline = pipeline.resize({
+      width: Math.max(1, Math.floor(width * scale)),
+      height: Math.max(1, Math.floor(height * scale)),
+      fit: 'inside',
+      withoutEnlargement: true,
+    })
+  }
+  let output
+  for (const quality of [92, 85, 75, 65, 55]) {
+    const result = await pipeline.clone().jpeg({ quality, mozjpeg: true }).toBuffer({ resolveWithObject: true })
+    output = result
+    if (result.data.byteLength <= MAX_DECISION_IMAGE_BYTES) break
+  }
+  if (output === undefined || output.data.byteLength > MAX_DECISION_IMAGE_BYTES) {
+    throw new ToolArgsError([`${label}: image is still larger than 16 MB after resizing`])
+  }
+  return {
+    bytes: output.data,
+    format: 'jpg',
+    mime: 'image/jpeg',
+    width: output.info.width,
+    height: output.info.height,
+  }
+}
+
+/** Prepare and validate the 1-4 images referenced by a Decision request. */
+async function prepareDecisionImages(images, ctx, session, signal) {
+  if (!Array.isArray(images) || images.length === 0 || images.length > MAX_DECISION_IMAGES) {
+    throw new ToolArgsError([`images must contain 1-${MAX_DECISION_IMAGES} entries`])
+  }
+  const ids = new Set()
+  const prepared = []
+  for (const [index, entry] of images.entries()) {
+    const id = typeof entry?.id === 'string' && entry.id.trim() !== '' ? entry.id.trim() : `img_${index}`
+    if (!/^[A-Za-z0-9_-]+$/u.test(id)) throw new ToolArgsError([`invalid image id "${id}"`])
+    if (ids.has(id)) throw new ToolArgsError([`duplicate image id "${id}"`])
+    ids.add(id)
+    if (typeof entry?.image !== 'string' || entry.image.trim() === '') {
+      throw new ToolArgsError([`image ${id} must include a path, data URL, or https URL`])
+    }
+    const bytes = await loadDecisionImageBytes(entry.image, ctx, session, signal)
+    const image = await prepareDecisionImage(bytes, `image ${id}`)
+    prepared.push({ id, ...image })
+  }
+  return prepared
+}
+
+/** Extract the useful message from a Decision error body. */
+function decisionErrorText(payload, raw) {
+  const detail = payload?.detail
+  if (typeof detail === 'string' && detail.trim() !== '') return detail.trim()
+  const parts = []
+  if (detail !== null && typeof detail === 'object') {
+    if (typeof detail.error_type === 'string' && detail.error_type !== '') parts.push(detail.error_type)
+    if (typeof detail.message === 'string' && detail.message !== '') parts.push(detail.message)
+  }
+  if (typeof payload?.error?.message === 'string' && payload.error.message !== '') parts.push(payload.error.message)
+  if (typeof payload?.error?.type === 'string' && payload.error.type !== '') parts.push(payload.error.type)
+  if (parts.length > 0) return parts.join(': ')
+  return String(raw ?? '').slice(0, 500)
+}
+
+function decisionQuestionsObject(questions) {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    throw new ToolArgsError(['questions must contain at least one question'])
+  }
+  const result = {}
+  for (const question of questions) {
+    if (question === null || typeof question !== 'object') {
+      throw new ToolArgsError(['each question must be an object'])
+    }
+    const name = String(question.name ?? '').trim()
+    if (!/^[A-Za-z0-9_-]+$/u.test(name)) {
+      throw new ToolArgsError([`invalid question name "${name}"`])
+    }
+    if (Object.hasOwn(result, name)) throw new ToolArgsError([`duplicate question name "${name}"`])
+    const type = question.type
+    if (!['choice', 'score', 'noul', 'box'].includes(type)) {
+      throw new ToolArgsError([`question ${name}: type must be choice, score, noul, or box`])
+    }
+    if (typeof question.instructions !== 'string' || question.instructions.trim() === '') {
+      throw new ToolArgsError([`question ${name}: instructions must be a nonempty string`])
+    }
+    const item = { type, instructions: question.instructions }
+    if (question.criteria !== undefined) {
+      if (type === 'choice') {
+        const criteria = question.criteria
+        const count = Array.isArray(criteria) ? criteria.length : (criteria !== null && typeof criteria === 'object' ? Object.keys(criteria).length : 0)
+        if (count < 2 || count > 255) {
+          throw new ToolArgsError([`question ${name}: choice criteria must have 2-255 options`])
+        }
+        item.criteria = criteria
+      } else if (type === 'score') {
+        if (!Array.isArray(question.criteria) || question.criteria.length < 2 || question.criteria.length > 10) {
+          throw new ToolArgsError([`question ${name}: score criteria must be an array of 2-10 levels`])
+        }
+        if (question.criteria.some(level => typeof level !== 'string')) {
+          throw new ToolArgsError([`question ${name}: score levels must be strings`])
+        }
+        item.criteria = question.criteria
+      } else if (type === 'noul') {
+        const criteria = question.criteria
+        if (criteria === null || typeof criteria !== 'object'
+          || typeof criteria.true !== 'string' || criteria.true.trim() === ''
+          || typeof criteria.false !== 'string' || criteria.false.trim() === '') {
+          throw new ToolArgsError([`question ${name}: noul criteria must include nonempty true and false descriptions`])
+        }
+        item.criteria = criteria
+      } else {
+        throw new ToolArgsError([`question ${name}: box does not use criteria`])
+      }
+    }
+    result[name] = item
+  }
+  return result
+}
+
+/** One Decision request with one API key; tries all configured keys on quota/auth failure. */
+async function requestDecisionOnce({ endpoint, apiKey, request, images, signal, timeoutMs, toolName }) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error(`Decision request timed out after ${timeoutMs} ms`)), timeoutMs)
+  const forwardAbort = () => controller.abort(signal.reason)
+  signal.addEventListener('abort', forwardAbort, { once: true })
+  try {
+    let response
+    if (images.length === 0) {
+      const json = JSON.stringify(request)
+      if (Buffer.byteLength(json) > MAX_DECISION_REQUEST_BYTES) {
+        throw new ToolArgsError(['Decision request body is larger than 32 MB'])
+      }
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: json,
+        signal: controller.signal,
+      })
+    } else {
+      const form = new FormData()
+      const requestWithAssets = { ...request, assets: {} }
+      images.forEach((image, index) => {
+        const part = `image_${index}`
+        requestWithAssets.assets[image.id] = { type: 'image', format: image.format, part }
+      })
+      const requestJson = JSON.stringify(requestWithAssets)
+      const totalBytes = Buffer.byteLength(requestJson)
+        + images.reduce((sum, image) => sum + image.bytes.byteLength, 0)
+        + 4096 * (images.length + 1)
+      if (totalBytes > MAX_DECISION_REQUEST_BYTES) {
+        throw new ToolArgsError(['Decision request body would exceed 32 MB; reduce the number or size of images'])
+      }
+      form.append('request', new Blob([requestJson], { type: 'application/json' }))
+      images.forEach((image, index) => {
+        form.append(`image_${index}`, new Blob([image.bytes], { type: image.mime }), `${image.id}.${image.format}`)
+      })
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'SenseNova-Danger-Zone-Images': 'true',
+        },
+        body: form,
+        signal: controller.signal,
+      })
+    }
+    const raw = await response.text()
+    let payload
+    try {
+      payload = raw === '' ? undefined : JSON.parse(raw)
+    } catch (_failure) {
+      payload = undefined
+    }
+    if (!response.ok) {
+      const detail = decisionErrorText(payload, raw)
+      return {
+        ok: false,
+        retryable: isKeyFailoverError(response.status, payload, raw),
+        error: new Error(`${toolName}: HTTP ${response.status}: ${detail}`),
+      }
+    }
+    if (payload === undefined || payload === null || typeof payload !== 'object' || payload.answers === undefined) {
+      return { ok: false, retryable: false, error: new Error(`${toolName}: the API returned no answers`) }
+    }
+    return { ok: true, payload }
+  } catch (error) {
+    return {
+      ok: false,
+      retryable: false,
+      error: error instanceof Error ? error : new Error(String(error)),
+    }
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', forwardAbort)
+  }
+}
+
+async function requestDecision({ endpoint, apiKeys, request, images, signal, timeoutMs, toolName }) {
+  let last
+  for (const apiKey of apiKeys) {
+    const result = await requestDecisionOnce({ endpoint, apiKey, request, images, signal, timeoutMs, toolName })
+    if (result.ok) return { payload: result.payload, apiKey }
+    last = result
+    if (!result.retryable) throw result.error
+  }
+  throw last?.error ?? new Error(`${toolName}: all configured API keys failed`)
+}
+
+async function rememberDecisionKey(ctx, apiKey, apiKeyEnv) {
+  const customKey = await resolveKeyRef(ctx, USER_API_KEY_ENV)
+  const fallbackKey = await resolveKeyRef(ctx, apiKeyEnv)
+  rememberActiveKey(ctx, apiKey, customKey, fallbackKey)
+}
+
+function decisionThresholds(config, args) {
+  const configPass = Number(liveConfig(config, 'decisionPassThreshold', DEFAULT_DECISION_PASS_THRESHOLD))
+  const configFail = Number(liveConfig(config, 'decisionFailThreshold', DEFAULT_DECISION_FAIL_THRESHOLD))
+  const pass = args.passThreshold === undefined ? configPass : Number(args.passThreshold)
+  const fail = args.failThreshold === undefined ? configFail : Number(args.failThreshold)
+  if (!Number.isFinite(pass) || pass < 0 || pass > 1 || !Number.isFinite(fail) || fail < 0 || fail > 1) {
+    throw new ToolArgsError(['passThreshold and failThreshold must be numbers between 0 and 1'])
+  }
+  if (pass <= fail) {
+    throw new ToolArgsError(['passThreshold must be greater than failThreshold'])
+  }
+  return { pass, fail }
 }
 
 /** Extract the JSON verdict from a vision reply, tolerating code fences and prose. */
@@ -552,6 +1013,105 @@ function renderImageResult(_args, value) {
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
+const DECISION_USAGE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: true,
+  properties: {
+    input_tokens: { type: 'integer', required: true },
+    output_tokens: { type: 'integer', required: true },
+  },
+}
+
+const DECISION_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    model: { type: 'string', required: true },
+    answers: { type: 'object', additionalProperties: true, required: true },
+    usage: DECISION_USAGE_SCHEMA,
+  },
+}
+
+const CHECK_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    model: { type: 'string', required: true },
+    overall: { type: 'string', required: true, enum: ['pass', 'warn', 'fail'] },
+    checks: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string', required: true },
+          instruction: { type: 'string', required: true },
+          critical: { type: 'boolean', required: true },
+          probability: { type: 'number', required: true },
+          status: { type: 'string', required: true, enum: ['pass', 'warn', 'fail'] },
+        },
+      },
+    },
+    failed: { type: 'array', required: true, items: { type: 'string' } },
+    uncertain: { type: 'array', required: true, items: { type: 'string' } },
+    repairInstructions: { type: 'string' },
+    thresholds: {
+      type: 'object',
+      additionalProperties: false,
+      required: true,
+      properties: {
+        pass: { type: 'number', required: true },
+        fail: { type: 'number', required: true },
+      },
+    },
+    usage: DECISION_USAGE_SCHEMA,
+  },
+}
+
+function formatNumber(value, digits = 4) {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : 'n/a'
+}
+
+function renderDecisionResult(_args, value) {
+  const lines = [`SenseNova Decision results (${value.model}).`, 'These are probabilities or coordinates, not free-form answers.']
+  for (const [name, answer] of Object.entries(value.answers ?? {})) {
+    if (answer?.type === 'choice') {
+      lines.push(`- ${name} (choice): ${String(answer.choice)}; confidence ${formatNumber(answer.confidence)}; probabilities ${JSON.stringify(answer.probabilities ?? {})}`)
+    } else if (answer?.type === 'score') {
+      lines.push(`- ${name} (score): ${formatNumber(answer.score)}; confidence ${formatNumber(answer.confidence)}; legend ${JSON.stringify(answer.legend ?? {})}`)
+    } else if (answer?.type === 'noul') {
+      lines.push(`- ${name} (noul): probability of true ${formatNumber(answer.noul)}`)
+    } else if (answer?.type === 'box' && answer.box !== undefined) {
+      lines.push(`- ${name} (box): left ${formatNumber(answer.box.left)}, top ${formatNumber(answer.box.top)}, right ${formatNumber(answer.box.right)}, bottom ${formatNumber(answer.box.bottom)}; confidence ${formatNumber(answer.confidence)}`)
+    } else {
+      lines.push(`- ${name}: ${JSON.stringify(answer)}`)
+    }
+  }
+  if (value.usage !== undefined) {
+    lines.push(`Input tokens: ${value.usage.input_tokens}; output tokens: ${value.usage.output_tokens}.`)
+  }
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
+function renderCheckResult(_args, value) {
+  const lines = [
+    `SenseNova Decision image check: ${value.overall} (thresholds: pass >= ${formatNumber(value.thresholds.pass, 2)}, fail <= ${formatNumber(value.thresholds.fail, 2)}).`,
+    'This check does not modify the image. Call sensenova_edit_image with the repair instructions if a repair is needed.',
+  ]
+  for (const check of value.checks ?? []) {
+    lines.push(`- ${check.name} [${check.status}]${check.critical ? ' critical' : ''}: probability ${formatNumber(check.probability)} — ${check.instruction}`)
+  }
+  if (value.failed.length > 0) lines.push(`Failed checks: ${value.failed.join(', ')}`)
+  if (value.uncertain.length > 0) lines.push(`Uncertain checks: ${value.uncertain.join(', ')}`)
+  if (value.repairInstructions !== undefined) lines.push(`Repair instructions: ${value.repairInstructions}`)
+  if (value.usage !== undefined) {
+    lines.push(`Input tokens: ${value.usage.input_tokens}; output tokens: ${value.usage.output_tokens}.`)
+  }
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
 const PROMPT_SKILL_NAME = 'sensenova-prompt'
 const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 
@@ -570,7 +1130,7 @@ const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 3. 缺少关键信息时，先补全或提出 1-3 个关键问题；不要凭空编造品牌、人物、数据或精确文字。
 4. 给用户一份确认稿：画面目标、建议提示词、需要确认的选项。
 5. 默认先给确认稿；只有用户明确说“直接生成”或“不用确认”时才跳过确认。用户说“帮我生成”不等于“直接生成”。
-6. 生成后用插件返回的 verification 做核对；不要用会话模型读图。
+6. 生成后用插件返回的 verification 做核对；不要用会话模型读图。有明确验收项时再用 sensenova_check_image 逐项验收；失败项可由 agent 调用 sensenova_edit_image 修复。
 
 ## 九维清单
 
@@ -644,12 +1204,14 @@ const PROMPT_SKILL_TEXT = `# SenseNova 文生图提示词规范
 
 const IMAGE_POLICY_TEXT = `## Image generation policy
 
-When the user asks to generate, create, draw, design, or render an image — including illustrations, posters, covers, icons, infographics, product shots, photos, avatars, or visual assets — call \`sensenova_generate_image\` first. If the user supplies reference images or asks to edit/rewrite an existing image, call \`sensenova_edit_image\` instead. Do not substitute HTML/CSS/SVG/canvas rendering or a web image search for a generation request unless the user explicitly asks for HTML/vector code, or the image tool is unavailable or fails. Use web search only to find existing images or references, not to fulfill a request to create one. For a web page or UI, use the appropriate frontend/HTML workflow; for an image asset or a visual to be placed into a page, use this tool. Posters and infographics with text should use this tool too; only use HTML when the user asks for editable HTML. If no API key is configured or the tool fails, say so and ask how to proceed instead of silently switching to HTML or search. After a SenseNova image tool returns, use its \`verification\` field for the visual check. Do not call \`read_image\` or another image-reading tool on the generated file with the session model; the session model may not accept images. Only read the image again if the user explicitly asks and the current model supports image input. For \`sensenova_edit_image\`, pass reference images as public URLs, data URLs, or local file paths; the plugin reads local paths, so the session model does not need image input. Before calling a SenseNova image tool, load the \`sensenova-prompt\` skill. For a new image request, check the prompt against its nine-dimension checklist; if key details are missing, present the completed prompt and ask the user to confirm or edit it, then generate. Do not call the image tool before that confirmation unless the user explicitly says '直接生成' or '不用确认'.`
+When the user asks to generate, create, draw, design, or render an image — including illustrations, posters, covers, icons, infographics, product shots, photos, avatars, or visual assets — call \`sensenova_generate_image\` first. If the user supplies reference images or asks to edit/rewrite an existing image, call \`sensenova_edit_image\` instead. Do not substitute HTML/CSS/SVG/canvas rendering or a web image search for a generation request unless the user explicitly asks for HTML/vector code, or the image tool is unavailable or fails. Use web search only to find existing images or references, not to fulfill a request to create one. For a web page or UI, use the appropriate frontend/HTML workflow; for an image asset or a visual to be placed into a page, use this tool. Posters and infographics with text should use this tool too; only use HTML when the user asks for editable HTML. If no API key is configured or the tool fails, say so and ask how to proceed instead of silently switching to HTML or search. After a SenseNova image tool returns, use its \`verification\` field for the visual check. Do not call \`read_image\` or another image-reading tool on the generated file with the session model; the session model may not accept images. Only read the image again if the user explicitly asks and the current model supports image input. For \`sensenova_edit_image\`, pass reference images as public URLs, data URLs, or local file paths; the plugin reads local paths, so the session model does not need image input. Before calling a SenseNova image tool, load the \`sensenova-prompt\` skill. For a new image request, check the prompt against its nine-dimension checklist; if key details are missing, present the completed prompt and ask the user to confirm or edit it, then generate. Do not call the image tool before that confirmation unless the user explicitly says '直接生成' or '不用确认'. For structured judgments — intent routing, tool selection, quality scoring, true/false requirement checks, or image localization — use \`sensenova_decision\` or \`sensenova_check_image\`; these return probabilities and coordinates, not free-form text or generated images.`
 
 export function apply(ctx, config) {
   const baseURL = textConfig(config, 'baseURL', DEFAULT_BASE_URL)
   const apiKeyEnv = textConfig(config, 'apiKeyEnv', DEFAULT_API_KEY_ENV)
   const requestTimeoutMs = numberConfig(config, 'requestTimeoutMs', DEFAULT_REQUEST_TIMEOUT_MS)
+  const decisionEndpointURL = decisionEndpoint(config, baseURL)
+  const decisionTimeoutMs = numberConfig(config, 'decisionTimeoutMs', DEFAULT_DECISION_TIMEOUT_MS)
 
   // This bundle ships its own settings section; keep the schema-derived form off.
   ctx.inject(['settings'], (settingsCtx) => {
@@ -948,6 +1510,253 @@ export function apply(ctx, config) {
         prompt,
         size: typeof payload.size === 'string' && payload.size !== '' ? payload.size : size,
         images,
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'sensenova_decision',
+    description:
+      'Use this tool for structured multimodal decisions with SenseNova Decision: single-choice classification (choice), '
+      + 'ordinal quality scoring (score), true/false probability judgments (noul), and single-image object localization (box). '
+      + 'It returns probabilities, scores, or normalized coordinates — never free text and never generated images. '
+      + 'Use it for intent routing, tool selection, requirement checks, quality scoring, multi-image consistency questions, '
+      + 'and object localization. For checklist-based image acceptance use sensenova_check_image instead. '
+      + 'Pass shared context in state; reference images as <asset:id> where id is the image id '
+      + '(default ids are img_0, img_1, ...). Images can be local paths, base64 data URLs, or public https URLs; '
+      + 'the plugin reads/converts them and adds the required experimental image header. '
+      + 'The API accepts 1-4 PNG/JPEG images; box questions require exactly one image. '
+      + 'Use noul for yes/no facts, choice for one of 2-255 options, score for 2-10 ordered levels, and box for one target. '
+      + 'Do not use this tool as a chat model, for open-ended critique, or for video/temporal grounding.',
+    parameters: {
+      state: {
+        required: true,
+        description: 'Shared context for all questions: a string, object, or array. Reference images as <asset:img_0>, <asset:img_1>, ...',
+        oneOf: [
+          { type: 'string' },
+          { type: 'object', additionalProperties: true },
+          { type: 'array', items: { type: 'json' } },
+        ],
+      },
+      questions: {
+        type: 'array',
+        required: true,
+        description: 'One or more questions. Each question has a unique name; choice criteria are an object/array of 2-255 options, score criteria an array of 2-10 levels, noul criteria optional {true,false} descriptions, and box uses instructions as the target description.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            name: { type: 'string', required: true, description: 'Unique question name used as the answer key.' },
+            type: { type: 'string', required: true, enum: ['choice', 'score', 'noul', 'box'] },
+            instructions: { type: 'string', required: true, description: 'Task instruction, evaluation criteria, or target to locate.' },
+            criteria: { type: 'json', description: 'Type-specific criteria: choice object/array (2-255), score array (2-10 strings), noul {true,false}; omit for box.' },
+          },
+        },
+      },
+      images: {
+        type: 'array',
+        description: 'Optional 1-4 images. Each entry is {id?, image}; id defaults to img_N. Reference an asset in state/instructions as <asset:id>.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            id: { type: 'string', description: 'Asset id used in <asset:id>; defaults to img_0, img_1, ...' },
+            image: { type: 'string', required: true, description: 'Local file path, base64 data URL, or public https URL.' },
+          },
+        },
+      },
+    },
+    output: {
+      schema: DECISION_OUTPUT_SCHEMA,
+      render: renderDecisionResult,
+    },
+    timeoutMs: DECISION_TOOL_TIMEOUT_MS,
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      if (args.state === undefined || args.state === null || (typeof args.state === 'string' && args.state.trim() === '')) {
+        throw new ToolArgsError(['state must not be blank'])
+      }
+      const questions = decisionQuestionsObject(args.questions)
+      const hasBox = Object.values(questions).some(question => question.type === 'box')
+      const rawImages = Array.isArray(args.images) ? args.images : []
+      if (hasBox && rawImages.length !== 1) {
+        throw new ToolArgsError(['box questions require exactly one image'])
+      }
+      const preparedImages = rawImages.length === 0
+        ? []
+        : await prepareDecisionImages(rawImages, ctx, exec.agent?.session, exec.signal)
+      const decisionModel = String(liveConfig(config, 'decisionModel', DEFAULT_DECISION_MODEL) ?? '').trim() || DEFAULT_DECISION_MODEL
+      const keyPreference = liveConfig(config, 'keyPreference', 'custom')
+      const apiKeys = await resolveApiKeys(ctx, apiKeyEnv, keyPreference, 'sensenova_decision')
+      const request = { model: decisionModel, state: args.state, questions }
+      const result = await requestDecision({
+        endpoint: decisionEndpointURL,
+        apiKeys,
+        request,
+        images: preparedImages,
+        signal: exec.signal,
+        timeoutMs: decisionTimeoutMs,
+        toolName: 'sensenova_decision',
+      })
+      if (result.apiKey !== apiKeys[0]) await rememberDecisionKey(ctx, result.apiKey, apiKeyEnv)
+      const payload = result.payload
+      return {
+        model: typeof payload.model === 'string' && payload.model !== '' ? payload.model : decisionModel,
+        answers: payload.answers ?? {},
+        usage: {
+          input_tokens: Number(payload.usage?.input_tokens ?? 0),
+          output_tokens: Number(payload.usage?.output_tokens ?? 0),
+        },
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'sensenova_check_image',
+    description:
+      'Check one generated image against an explicit checklist with SenseNova Decision (noul questions). '
+      + 'Returns each check probability and pass/warn/fail status, an overall status, failed/uncertain check names, '
+      + 'and repair instructions for failed checks. It does not modify the image; if repair is needed, call sensenova_edit_image '
+      + 'with the returned repairInstructions. Pass image as the image under review and optional reference images; '
+      + 'context/references can be mentioned in check instructions using <asset:img_0> and <asset:img_1>, .... '
+      + 'Use the sensenova-prompt skill to derive the checklist from the user requirement. '
+      + 'Default thresholds are pass >= 0.85 and fail <= 0.15; treat them as provisional and calibrate on real samples.',
+    parameters: {
+      image: {
+        type: 'string',
+        required: true,
+        description: 'Image under review: local path, base64 data URL, or public https URL.',
+      },
+      references: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional reference images (up to 3); total images including the reviewed image is at most 4.',
+      },
+      checks: {
+        type: 'array',
+        required: true,
+        description: 'Checklist items. Each item becomes a noul question; critical items make the overall result fail.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            name: { type: 'string', required: true },
+            instruction: { type: 'string', required: true, description: 'A yes/no statement or condition to verify.' },
+            critical: { type: 'boolean', description: 'Defaults to true; set false for optional/nice-to-have checks.' },
+            criteria: { type: 'json', description: 'Optional noul criteria object with nonempty true and false descriptions.' },
+          },
+        },
+      },
+      prompt: {
+        type: 'string',
+        description: 'Optional original user requirement, included in the shared state.',
+      },
+      passThreshold: {
+        type: 'number',
+        description: 'Probability at or above which a check passes (0-1). Omit to use the settings default.',
+      },
+      failThreshold: {
+        type: 'number',
+        description: 'Probability at or below which a check fails (0-1). Omit to use the settings default.',
+      },
+    },
+    output: {
+      schema: CHECK_OUTPUT_SCHEMA,
+      render: renderCheckResult,
+    },
+    timeoutMs: DECISION_TOOL_TIMEOUT_MS,
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      const image = typeof args.image === 'string' ? args.image.trim() : ''
+      if (image === '') throw new ToolArgsError(['image must not be blank'])
+      const references = Array.isArray(args.references)
+        ? args.references.map(item => String(item).trim()).filter(item => item !== '')
+        : []
+      if (references.length > 3) throw new ToolArgsError(['references must contain at most 3 images'])
+      const checkItems = Array.isArray(args.checks) ? args.checks : []
+      if (checkItems.length === 0) throw new ToolArgsError(['checks must contain at least one item'])
+      const thresholds = decisionThresholds(config, args)
+      const questions = []
+      const definitions = []
+      for (const [index, check] of checkItems.entries()) {
+        if (check === null || typeof check !== 'object') {
+          throw new ToolArgsError([`checks[${index}] must be an object`])
+        }
+        const name = typeof check.name === 'string' ? check.name.trim() : ''
+        const instruction = typeof check.instruction === 'string' ? check.instruction.trim() : ''
+        if (name === '' || instruction === '') {
+          throw new ToolArgsError([`checks[${index}] requires name and instruction`])
+        }
+        const question = { name, type: 'noul', instructions: instruction }
+        if (check.criteria !== undefined) question.criteria = check.criteria
+        questions.push(question)
+        definitions.push({ name, instruction, critical: check.critical !== false })
+      }
+      const questionMap = decisionQuestionsObject(questions)
+      const imageEntries = [
+        { id: 'img_0', image },
+        ...references.map((reference, index) => ({ id: `img_${index + 1}`, image: reference })),
+      ]
+      const preparedImages = await prepareDecisionImages(imageEntries, ctx, exec.agent?.session, exec.signal)
+      const stateLines = ['Image <asset:img_0> is the image under review.']
+      if (references.length > 0) {
+        stateLines.push(`Reference images: ${references.map((_reference, index) => `<asset:img_${index + 1}>`).join(', ')}.`)
+      }
+      if (typeof args.prompt === 'string' && args.prompt.trim() !== '') {
+        stateLines.push(`Original requirement: ${args.prompt.trim()}`)
+      }
+      const decisionModel = String(liveConfig(config, 'decisionModel', DEFAULT_DECISION_MODEL) ?? '').trim() || DEFAULT_DECISION_MODEL
+      const keyPreference = liveConfig(config, 'keyPreference', 'custom')
+      const apiKeys = await resolveApiKeys(ctx, apiKeyEnv, keyPreference, 'sensenova_check_image')
+      const request = { model: decisionModel, state: stateLines.join('\n'), questions: questionMap }
+      const result = await requestDecision({
+        endpoint: decisionEndpointURL,
+        apiKeys,
+        request,
+        images: preparedImages,
+        signal: exec.signal,
+        timeoutMs: decisionTimeoutMs,
+        toolName: 'sensenova_check_image',
+      })
+      if (result.apiKey !== apiKeys[0]) await rememberDecisionKey(ctx, result.apiKey, apiKeyEnv)
+      const payload = result.payload
+      const checks = []
+      for (const definition of definitions) {
+        const answer = payload.answers?.[definition.name]
+        if (answer === null || answer === undefined || answer.type !== 'noul' || typeof answer.noul !== 'number') {
+          throw new Error(`sensenova_check_image: the API returned no noul answer for "${definition.name}"`)
+        }
+        const probability = answer.noul
+        const status = probability >= thresholds.pass ? 'pass' : probability <= thresholds.fail ? 'fail' : 'warn'
+        checks.push({
+          name: definition.name,
+          instruction: definition.instruction,
+          critical: definition.critical,
+          probability,
+          status,
+        })
+      }
+      const failed = checks.filter(check => check.status === 'fail').map(check => check.name)
+      const uncertain = checks.filter(check => check.status === 'warn').map(check => check.name)
+      const overall = checks.some(check => check.status === 'fail' && check.critical)
+        ? 'fail'
+        : (checks.some(check => check.status !== 'pass') ? 'warn' : 'pass')
+      const failedChecks = checks.filter(check => check.status === 'fail')
+      const repairInstructions = failedChecks.length === 0
+        ? undefined
+        : `Keep everything else unchanged and fix only these failed requirements: ${failedChecks.map((check, index) => `(${index + 1}) ${check.instruction}`).join('; ')}`
+      return {
+        model: typeof payload.model === 'string' && payload.model !== '' ? payload.model : decisionModel,
+        overall,
+        checks,
+        failed,
+        uncertain,
+        ...(repairInstructions === undefined ? {} : { repairInstructions }),
+        thresholds,
+        usage: {
+          input_tokens: Number(payload.usage?.input_tokens ?? 0),
+          output_tokens: Number(payload.usage?.output_tokens ?? 0),
+        },
       }
     },
   }))

@@ -1,8 +1,8 @@
 {
   "name": "dsh-sensenova-image",
-  "version": "0.5.10",
+  "version": "0.6.0",
   "private": false,
-  "description": "SenseNova U-series text-to-image tool with Flash-series visual checks and a settings page for DeepSeek Harness",
+  "description": "SenseNova U-series image generation/editing, Flash-series visual checks, and Decision multimodal decision tools for DeepSeek Harness",
   "license": "MIT",
   "type": "module",
   "main": "index.js",
@@ -31,6 +31,9 @@
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "^0.1.7-rc.1 || ^0.2.0-rc.1 || ^0.3.0-0",
     "@deepseek-ai/schemastery": ">=3.18.4 <4"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.35.3"
   },
   "keywords": [
     "dsh",

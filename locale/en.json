@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "SenseNova image",
-    "description": "Generate images with a SenseNova U-series model and check them with a SenseNova Flash-series model; the settings page controls the model, size, watermark, and other defaults.",
+    "description": "Generate images with a SenseNova U-series model, check them with a SenseNova Flash-series model, and make structured multimodal decisions with SenseNova Decision; the settings page controls models, thresholds, size, and other defaults.",
     "detail": "docs/DETAIL.md"
   }
 }

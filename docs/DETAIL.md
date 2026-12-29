@@ -4,8 +4,10 @@
 
 - `sensenova_generate_image`：根据文本提示生成图片，下载并保存到会话工作目录，返回绝对路径、字节数和可直接展示的 Markdown。
 - `sensenova_edit_image`：输入 1–5 张参考图和编辑指令，完成图生图 / 图片改写；第一张为主图。
+- `sensenova_decision`：调用 SenseNova Decision，完成 `choice` / `score` / `noul` / `box` 结构化决策。
+- `sensenova_check_image`：用 Decision 对图片做清单式验收，返回每项概率与 pass/warn/fail。
 - 图片模型可在设置页配置，默认 `sensenova-u1.6-lite`；视觉核对模型也可配置，默认 `sensenova-6.9-flash`。
-- 两个模型共用同一套 API Key 和 base URL：默认使用 `SENSENOVA_API_KEY`；设置页保存自定义 Key 后，两个模型都优先使用它。
+- 图片、视觉核对和 Decision 共用同一套 API Key：默认使用 `SENSENOVA_API_KEY`；设置页保存自定义 Key 后优先使用它。
 
 ## 为什么不是聊天模型
 
@@ -22,7 +24,34 @@ U 系列图片模型服务端只提供 OpenAI 兼容的图像接口：
 
 当前默认值：图片模型 `sensenova-u1.6-lite`；视觉核对 `sensenova-6.9-flash`。这些是技术默认值，设置页可直接修改。
 
+Decision 也不是聊天模型：它走专用端点 `POST https://token.sensenova.cn/sensenova-decision/v1/systemone`，模型固定为 `sensenova-decision`（可在设置页修改），返回 `answers` 里的概率、分数或归一化坐标，而不是自由文本或图片，因此同样只能通过自定义 Tool 接入。
+
 > 官方文档已把文生图模型更新为 `sensenova-u1.6-lite` 与 `sensenova-u1-pro`。平台的 `GET /v1/models` 可能短暂滞后；以官方文档和实际调用为准。
+
+## Decision 决策工具
+
+`sensenova_decision` 支持四类问题：
+
+| 类型 | 用途 | 输入约束 | 返回 |
+| --- | --- | --- | --- |
+| `choice` | 意图识别、工具选择、分类 | 2–255 个选项 | `choice`、`probabilities`、`confidence` |
+| `score` | 等级评分 | 2–10 个有序等级 | `score`、`probabilities`、`legend`、`confidence` |
+| `noul` | 条件判断、规则核对 | 可选 `criteria.true` / `criteria.false`，必须同时非空 | `noul`（为真的概率 0–1） |
+| `box` | 单图目标定位 | 仅支持单图 | 归一化 `box.{left,top,right,bottom}`、`confidence` |
+
+工具参数：`state`（string/object/array，必需）、`questions`（数组，必需）、`images`（可选，1–4 张）。图片项的 `id` 会用于 `<asset:id>` 引用；不填时按顺序分配 `img_0`、`img_1`……。`box` 与多图同时出现时插件在发请求前报错。
+
+图片请求必须带官方实验性请求头：
+
+```http
+SenseNova-Danger-Zone-Images: true
+```
+
+插件会在有图片时自动添加。图片支持本地路径、base64 Data URL、公网 HTTPS URL；公网 URL 由插件下载（拒绝 `http://`、私网/回环地址，最多 3 次重定向）。官方限制：每次 1–4 张 PNG/JPEG，单张 ≤16 MiB，整个请求体 ≤32 MiB，宽高 1–8,192，总像素 ≤33,554,432，长短边比 ≤200:1；超过 1,638,400 像素时服务端会等比缩小。WebP/BMP/GIF 需转换；插件通过可选的 `sharp` 依赖转换格式、压缩并控制在限制内，未安装 `sharp` 时只接受 PNG/JPEG。请求使用 multipart/form-data（`request` 字段为 JSON Blob，图片为独立文件字段），避免 Base64 体积膨胀。
+
+Decision 错误体通常是 `{"detail":{"error_type":"...","message":"..."}}` 或 `{"detail":"..."}`；插件解析后显示。Key 的 401/402/403/429 或额度限制复用现有自动切换逻辑；400（例如多图 + `box`）不会切换 Key。API 当前只支持文本和图像，不支持视频输入和视频时序定位。
+
+`sensenova_check_image` 将一个检查清单转成多个 `noul` 问题：返回每项概率、状态、整体状态、失败项和 `repairInstructions`。它**不会自动编辑图片**；需要修复时由 agent 调用 `sensenova_edit_image`。状态规则：`noul >= passThreshold` 为 pass，`<= failThreshold` 为 fail，中间为 warn；关键项 fail 时整体 fail，非关键项 fail 或存在 warn 时整体 warn。默认阈值 `pass=0.85`、`fail=0.15`，可在设置页或工具参数覆盖；这是初始值，必须用真实样本校准。尚未实现自动修复闭环（0.6.x 计划）。
 
 ## 提示词规范（sensenova-prompt）
 
@@ -104,6 +133,9 @@ DSH 没有全局“工具优先级”开关，模型是根据系统提示和工�
 | API Key | 文本（密码输入） | 默认使用当前配置的 `SENSENOVA_API_KEY`；填写并保存后优先使用你的 Key。Key 保存在 DSH 凭据库，不写入插件配置；可随时清除恢复默认。图片生成和视觉核对共用这个 Key。 |
 | 图片模型（U 系列） | 文本 | 模型 ID；默认 `sensenova-u1.6-lite`。 |
 | 视觉核对模型（Flash 系列） | 文本 | 模型 ID；默认 `sensenova-6.9-flash`。 |
+| 决策模型（Decision） | 文本 | 模型 ID；默认 `sensenova-decision`。 |
+| 图片验收通过阈值 | 数字 0–1 | Decision `check_image` 概率达到或高于此值视为通过；默认 `0.85`，需校准。 |
+| 图片验收失败阈值 | 数字 0–1 | Decision `check_image` 概率低于或等于此值视为失败；默认 `0.15`，必须小于通过阈值。 |
 | 尺寸 / 分辨率 | auto（默认）、2048×2048（1:1，2K）、2720×1536（16:9，2K）、1536×2720（9:16，2K）、1664×2496（2:3，2K）、2496×1664（3:2，2K）、4096×4096（1:1，4K）、自定义 | 本接口没有单独的 `resolution` 参数，`size` 就是输出分辨率；`auto` 自动适配（编辑时跟随主图）；宽高需为 512–4096、32 的倍数、比例不超过 3:1。 |
 | 生成张数 | 1–4 | 张数越多，耗时和配额消耗越高。 |
 | 水印 | 开 / 关 | 开启后图片带平台水印；公测期关闭可生成无水印原图。 |
@@ -170,6 +202,10 @@ DSH 没有全局“工具优先级”开关，模型是根据系统提示和工�
     apiKeyEnv: SENSENOVA_API_KEY
     baseURL: https://token.sensenova.cn/v1
     model: sensenova-u1.6-lite
+    visionModel: sensenova-6.9-flash
+    decisionModel: sensenova-decision
+    decisionPassThreshold: 0.85
+    decisionFailThreshold: 0.15
     size: auto
     n: 1
     watermark: false
@@ -179,14 +215,19 @@ DSH 没有全局“工具优先级”开关，模型是根据系统提示和工�
     output_format: png
     outputDir: generated-images
     requestTimeoutMs: 300000
+    decisionTimeoutMs: 120000
 ```
 
 `apiKeyEnv` 指向 DSH 凭据库中的引用名；默认使用模型页已保存的 `SENSENOVA_API_KEY`。密钥也可以在启动环境中导出，凭据库中的值优先。自定义 Key 会同时用于图片生成和视觉核对。
+
+`decisionBaseURL` 可覆盖 Decision 端点基址（默认为空，自动由 `baseURL` 推导为 `/sensenova-decision/v1/systemone`）；`decisionTimeoutMs` 为决策请求超时。`sharp` 是可选依赖，用于 WebP/BMP/GIF 转换和尺寸/体积控制；未安装时 PNG/JPEG 仍可用。
 
 ## 限制
 
 - 生成接口按次计费/消耗配额；公测期有免费额度，以平台控制台为准。
 - 视觉核对会额外消耗 Flash 系列模型的 token；关闭“视觉核对”可跳过。
+- Decision 按输入 token 计费，`usage.output_tokens` 恒为 0；每次 `check_image` 会增加一次决策调用，建议先用小样本校准阈值/确认收益。
+- Decision 图片能力在官方 API 中标注为实验性，需要 `SenseNova-Danger-Zone-Images: true`；插件自动添加该请求头。
 - 返回的临时 URL 24 小时后失效；插件已把图片下载到本地，长期使用请引用 `path`。
 - U 系列图片生成/编辑耗时波动较大（512×512 实测约 90 秒，2048×2048 约 50 秒）；4K 或多张会更久。工具超时为 6 分钟，图片请求超时为 5 分钟。
 - 官方文档目前 `n` 仅支持 1；插件按用户选择保留 1–4，超过 API 支持时以接口返回为准。

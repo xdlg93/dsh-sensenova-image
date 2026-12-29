@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- Add `sensenova_decision` for SenseNova Decision structured multimodal decisions: `choice`, `score`, `noul`, and `box`; reuse the existing API keys, preference toggle, and quota failover.
+- Add `sensenova_check_image` for checklist-based image acceptance with per-check probabilities, pass/warn/fail status, overall status, and repair instructions; it never edits the image automatically.
+- Support text and 1-4 images, local paths, Data URLs, and public HTTPS URLs; send the required experimental `SenseNova-Danger-Zone-Images` image header and use multipart uploads.
+- Add optional `sharp` dependency for WebP/BMP/GIF conversion, resizing, and upload-size control; PNG/JPEG still work without `sharp`.
+- Add Settings rows for the Decision model and pass/fail thresholds; defaults are `sensenova-decision`, `0.85`, and `0.15`.
+
 ## 0.5.10
 
 - Relax `engines.dsh` to `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`, covering DSH 0.4.x up to `<0.5.0` without claiming 0.5.0.
