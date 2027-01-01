@@ -29,7 +29,7 @@ The plugin keeps the configured `SENSENOVA_API_KEY` and the optional key saved i
 
 Version `0.5.0` and later shows **插件更新** at the top of **Settings → SenseNova 文生图**. It reads the market index, compares the installed Git version, and calls the DSH plugin manager's `updateBundle` with the target commit. Clicking **更新到 x.y.z** replaces the installed version in place without uninstalling. The row shows checking/removing/installing/restoring steps and the install-log tail; on failure it shows the management error code, diagnostic, pnpm output and a network hint. The target spec is built from the installed Git origin, so a copy installed through a mirror or proxy updates through the same origin. The page may reload while the plugin restarts.
 
-This requires a Git installation (the market index uses Git). A `link:`/local install shows that in-place update is unsupported. `0.5.0` is the first version with the button, so install `0.5.0` once from Discover; later updates are one click.
+This requires a Git installation (the market index uses Git). A `link:`/local install shows that in-place update is unsupported. `0.5.0` is the first version with the button, so install `0.5.0` once from Discover; later updates are one click. DSH `0.2.1` does not provide `updateBundle`, so update checks run there but the one-click update button is unavailable.
 
 ## Prompt spec skill
 
@@ -106,14 +106,14 @@ This is a prompt-level default, not a hard tool lock. An explicit user instructi
    `https://xdlg93.github.io/dsh-sensenova-image/index.json`
 
    Mirrors: `https://cdn.jsdelivr.net/gh/xdlg93/dsh-sensenova-image@main/docs/index.json` and `https://raw.githubusercontent.com/xdlg93/dsh-sensenova-image/main/docs/index.json`. The CDN and raw mirrors can lag briefly.
-4. Search for `sensenova` and install version `0.6.1` (or an older version from the Versions list).
+4. Search for `sensenova` and install version `0.6.2` (or an older version from the Versions list).
 
 The API key is read from the `SENSENOVA_API_KEY` credential reference by default. You can also save a custom key on **Settings → SenseNova 文生图**: it is stored in the DSH credential store and takes precedence; clear it to fall back to `SENSENOVA_API_KEY`. The same key is used for the U-series image model and the Flash-series visual check.
 
 ## Install manually from Git
 
 ```sh
-dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.6.1'
+dsh plugin --profile web add 'git+https://github.com/xdlg93/dsh-sensenova-image.git#v0.6.2'  # privacy-ok
 ```
 
 For a monorepo the plugin manager uses the package directory; this repository keeps the package at the root.
@@ -172,6 +172,7 @@ Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-f
 
 ## Versions
 
+- `0.6.2` — allow DSH `0.2.1-rc.1` and later 0.2.x by relaxing `engines.dsh`; semver-verified, no runtime changes.
 - `0.6.1` — add `sensenova_generate_checked` for an automatic generate → Decision check → targeted edit → re-check loop, plus Settings defaults for verification mode (Flash / Decision / Both) and repair rounds.
 - `0.6.0` — add `sensenova_decision` and `sensenova_check_image` tools with Decision key failover, image conversion via optional `sharp`, configurable model/thresholds, and endpoint/limit validation.
 - `0.5.10` — relax `engines.dsh` to include DSH 0.4.x up to `<0.5.0`; semver-verified, no runtime API changes.
@@ -194,7 +195,7 @@ Defaults: image model `sensenova-u1.6-lite`; visual-check model `sensenova-6.9-f
 - `0.2.0` — Fast model + settings page.
 - `0.1.0` — initial Lite-only tool.
 
-All twenty-one are preserved as Git tags (`v0.1.0` … `v0.6.1`) and in the plugin market index. Each declares DSH compatibility `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`.
+All twenty-two are preserved as Git tags (`v0.1.0` … `v0.6.2`) and in the plugin market index. The current release declares DSH compatibility `^0.2.1-rc.1 || ^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`.
 
 ## Local directory (`link:`) installs
 
@@ -209,7 +210,7 @@ node --check index.js
 node --check client.js
 ```
 
-`engines.dsh` is `^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`, which covers 0.2.2-rc.5 through 0.4.x but not 0.5.0.
+`engines.dsh` is `^0.2.1-rc.1 || ^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`, which covers 0.2.1-rc.1 and later 0.2.x through 0.4.x but not 0.5.0.
 
 ## License
 

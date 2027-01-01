@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2
+
+- Relax `engines.dsh` to `^0.2.1-rc.1 || ^0.2.2-rc.5 || ^0.2.3-alpha.2 || ^0.3.0-rc.2 || ^0.4.0-alpha.1`, so DSH `0.2.1-rc.1` and later 0.2.x installs accept the plugin alongside the existing 0.3.x and 0.4.x range.
+- Semver-verified against `0.2.1-rc.1`, `0.2.1`, `0.2.2-rc.5`, `0.3.0-rc.2`, and `0.4.0-alpha.1`; no runtime code changes.
+- On DSH 0.2.1, one-click in-plugin updates are unavailable because `pluginManager.updateBundle` does not exist yet, and the custom key field falls back to a fixed mask because `CredentialInfo.masked` is absent; image generation, editing, Decision tools, settings, and key management still work.
+
 ## 0.6.1
 
 - Add `sensenova_generate_checked` with Flash / Decision / Both verification modes, a generate → Decision checklist → targeted image edit → re-check loop, `maxRepairRounds` (default 1, max 2), best-attempt selection, and per-round summaries.
